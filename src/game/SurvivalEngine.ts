@@ -1,8 +1,11 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   CHUNK_SIZE,
   DroppedItem,
+  GameSettings,
+  GraphicsQuality,
   ItemId,
   ITEMS,
   RemotePlayerState,
@@ -10,9 +13,13 @@ import {
   WATER_LEVEL,
   WeatherType,
   WildlifeEntity,
+  WorldBoat,
   WorldNode,
   WorldStructure,
+  canToolHarvestNode,
   generateChunkNodes,
+  getHarvestDamage,
+  getNodeMaxHp,
   getTerrainHeight,
 } from '../shared/survivalTypes';
 import { SurvivalSoundEngine } from './soundEngine';
@@ -20,6 +27,7 @@ import {
   ProceduralMaterials,
   SharedGeometries,
   TerrainChunk,
+  buildBoatGroup,
   buildNodeGroup,
   buildRemotePlayerGroup,
   buildStructureGroup,
@@ -33,7 +41,7 @@ import {
 } from './worldGen';
 
 export interface TargetPrompt {
-  type: 'node' | 'structure' | 'drop' | 'wildlife' | 'player' | 'water' | 'build';
+  type: 'node' | 'structure' | 'drop' | 'wildlife' | 'player' | 'water' | 'build' | 'boat';
   id?: string;
   title: string;
   subtitle: string;
@@ -73,7 +81,14 @@ export interface EngineCallbacks {
   onEmitWildlifeHit: (entityId: string, damage: number) => void;
   onEmitPlayerHit: (targetPlayerId: string, damage: number) => void;
   onEmitAllyInvite: (targetPlayerId: string) => void;
+  onEmitBoatPlace: (x: number, z: number, yaw: number) => void;
+  onEmitBoatBoard: (boatId: string) => void;
+  onEmitBoatDrive: (boatId: string, x: number, z: number, yaw: number, speed: number) => void;
+  onEmitBoatExit: (boatId: string) => void;
+  onBoatSeatChange: (role: 'driver' | 'passenger' | null) => void;
+  onUseConsumable: (itemId: ItemId) => void;
   onStatusToast: (msg: string) => void;
+  onFpsUpdate?: (fps: number) => void;
 }
 
 interface BurstParticle {
@@ -91,7 +106,23 @@ const _skyDay = new THREE.Color(0x8bc0b8);
 const _skySunset = new THREE.Color(0xd98a5b);
 const _skyNight = new THREE.Color(0x091216);
 const _skyRain = new THREE.Color(0x465b57);
-const _tmpColor = new THREE.Color();
+const _zenithDay = new THREE.Color(0x2d74b8);
+const _zenithSunset = new THREE.Color(0x4b4276);
+const _zenithNight = new THREE.Color(0x040912);
+const _zenithRain = new THREE.Color(0x324348);
+
+const _cloudDay = new THREE.Color(0xf6f8fa);
+const _cloudSunset = new THREE.Color(0xf2b38c);
+const _cloudNight = new THREE.Color(0x1b2738);
+const _cloudRain = new THREE.Color(0x637375);
+
+interface CloudCluster {
+  mesh: THREE.Mesh;
+  ox: number;
+  oz: number;
+  oy: number;
+  speed: number;
+}
 
 export class SurvivalEngine {
   private container: HTMLElement;
@@ -107,11 +138,29 @@ export class SurvivalEngine {
   private geos: SharedGeometries;
 
   private sunLight: THREE.DirectionalLight;
+  private moonLight: THREE.DirectionalLight;
   private hemiLight: THREE.HemisphereLight;
   private fog: THREE.FogExp2;
+  private skyDome: THREE.Mesh;
+  private skyUniforms: {
+    uZenith: { value: THREE.Color };
+    uHorizon: { value: THREE.Color };
+    uSunDir: { value: THREE.Vector3 };
+    uMoonDir: { value: THREE.Vector3 };
+    uNightFactor: { value: number };
+  };
   private sunOrb: THREE.Mesh;
+  private sunHalo: THREE.Mesh;
+  private moonOrb: THREE.Mesh;
   private starPoints: THREE.Points;
   private starGeo: THREE.BufferGeometry;
+  private starUniforms: {
+    uTime: { value: number };
+    uOpacity: { value: number };
+  };
+  private cloudMat: THREE.MeshStandardMaterial;
+  private cloudGeos: THREE.BufferGeometry[] = [];
+  private cloudClusters: CloudCluster[] = [];
 
   private chunks = new Map<string, TerrainChunk>();
   private depletedNodes = new Set<string>();
@@ -119,6 +168,10 @@ export class SurvivalEngine {
 
   private structureMeshes = new Map<string, { data: WorldStructure; group: THREE.Group }>();
   private dropMeshes = new Map<string, { data: DroppedItem; group: THREE.Group }>();
+  private boatMeshes = new Map<
+    string,
+    { data: WorldBoat; group: THREE.Group; tx: number; tz: number; tyaw: number }
+  >();
   private remotePlayers = new Map<
     string,
     { data: RemotePlayerState; group: THREE.Group; tx: number; ty: number; tz: number; tyaw: number }
@@ -141,8 +194,13 @@ export class SurvivalEngine {
   private bobPhase = 0;
 
   private buildPreviewKind: StructureKind | null = null;
+  private boatPreviewActive = false;
   private buildGhostGroup: THREE.Group | null = null;
   private buildGhostValid = false;
+
+  private seatedBoatId: string | null = null;
+  private seatedRole: 'driver' | 'passenger' | null = null;
+  private lastBoatDriveEmit = 0;
 
   private seed = 482719;
   private worldTime = 9.0;
@@ -152,10 +210,21 @@ export class SurvivalEngine {
   private isPlaying = false;
   private isDead = false;
   private uiBlocked = false;
+  private godMode = false;
+  private flyMode = false;
+
+  private graphicsQuality: GraphicsQuality = 'balanced';
+  private shadowsEnabled = true;
+  private showFps = false;
+  private lookSensitivity = 1.0;
+  private chunkRadius = 3;
+  private chunkGrassMax = 38;
+  private chunksPending = false;
 
   private pos = new THREE.Vector3(0, 2.5, 0);
   private velY = 0;
   private onGround = true;
+  private wasInWater = false;
   private maxFallY = 2.5;
   private yaw = 0;
   private pitch = -0.08;
@@ -172,6 +241,9 @@ export class SurvivalEngine {
   private lastTargetCheck = 0;
   private currentTarget: TargetPrompt | null = null;
   private lastTargetKey = '';
+  private fpsFrames = 0;
+  private fpsAccum = 0;
+  private shadowFrameToggle = false;
   private disposed = false;
 
   constructor(container: HTMLElement, callbacks: EngineCallbacks) {
@@ -190,19 +262,26 @@ export class SurvivalEngine {
       return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
     })();
 
+    const isMobileLike =
+      typeof window !== 'undefined' &&
+      (window.matchMedia('(pointer: coarse)').matches || window.innerWidth < 900);
+    this.graphicsQuality = this.isSoftwareGl || isMobileLike ? 'balanced' : 'balanced';
+
     this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl,
+      antialias: !this.isSoftwareGl && !isMobileLike,
       powerPreference: 'high-performance',
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5));
     this.renderer.setSize(
       container.clientWidth || window.innerWidth,
       container.clientHeight || window.innerHeight,
     );
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
@@ -210,8 +289,8 @@ export class SurvivalEngine {
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x8bc0b8);
-    this.fog = new THREE.FogExp2(0x8bc0b8, 0.0095);
+    this.scene.background = new THREE.Color(0x9bd0cb);
+    this.fog = new THREE.FogExp2(0x9bd0cb, 0.0058);
     this.scene.fog = this.fog;
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
@@ -222,52 +301,213 @@ export class SurvivalEngine {
       72,
       (container.clientWidth || window.innerWidth) / (container.clientHeight || window.innerHeight),
       0.12,
-      260,
+      340,
     );
     this.scene.add(this.camera);
 
-    this.hemiLight = new THREE.HemisphereLight(0xa5d8ff, 0x3b4d2b, 0.74);
+    this.skyUniforms = {
+      uZenith: { value: new THREE.Color(0x2d74b8) },
+      uHorizon: { value: new THREE.Color(0x9bd0cb) },
+      uSunDir: { value: new THREE.Vector3(0.4, 0.7, 0.3).normalize() },
+      uMoonDir: { value: new THREE.Vector3(-0.4, -0.7, -0.3).normalize() },
+      uNightFactor: { value: 0 },
+    };
+    const skyMat = new THREE.ShaderMaterial({
+      uniforms: this.skyUniforms,
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+      vertexShader: `
+        varying vec3 vWorldDir;
+        void main() {
+          vWorldDir = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uZenith;
+        uniform vec3 uHorizon;
+        uniform vec3 uSunDir;
+        uniform vec3 uMoonDir;
+        uniform float uNightFactor;
+        varying vec3 vWorldDir;
+        void main() {
+          vec3 dir = normalize(vWorldDir);
+          float h = clamp(dir.y, 0.0, 1.0);
+          float factor = pow(h, 0.55);
+          vec3 col = mix(uHorizon, uZenith, factor);
+
+          float sunDot = max(0.0, dot(dir, normalize(uSunDir)));
+          float sunGlow = pow(sunDot, 16.0) * 0.45 + pow(sunDot, 120.0) * 0.65;
+          col += vec3(1.0, 0.86, 0.62) * sunGlow * (1.0 - uNightFactor);
+
+          float moonDot = max(0.0, dot(dir, normalize(uMoonDir)));
+          float moonGlow = pow(moonDot, 36.0) * 0.25 + pow(moonDot, 180.0) * 0.45;
+          col += vec3(0.7, 0.82, 1.0) * moonGlow * uNightFactor;
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    });
+    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(285, 24, 16), skyMat);
+    this.scene.add(this.skyDome);
+
+    this.hemiLight = new THREE.HemisphereLight(0xa5d8ff, 0x3b4d2b, 0.8);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff1d0, 1.6);
+    this.sunLight = new THREE.DirectionalLight(0xfff1d0, 1.75);
     this.sunLight.position.set(24, 38, 18);
     this.sunLight.castShadow = !this.isSoftwareGl;
-    this.sunLight.shadow.mapSize.width = 1024;
-    this.sunLight.shadow.mapSize.height = 1024;
+    this.sunLight.shadow.mapSize.width = this.isSoftwareGl ? 512 : 1024;
+    this.sunLight.shadow.mapSize.height = this.isSoftwareGl ? 512 : 1024;
     this.sunLight.shadow.camera.near = 2;
-    this.sunLight.shadow.camera.far = 100;
-    const d = 32;
+    this.sunLight.shadow.camera.far = 128;
+    const d = 46;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.0005;
-    this.sunLight.shadow.normalBias = 0.02;
+    this.sunLight.shadow.bias = -0.0004;
+    this.sunLight.shadow.normalBias = 0.024;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    // Sun orb + night starfield dome
+    this.moonLight = new THREE.DirectionalLight(0x9bb8e8, 0.0);
+    this.moonLight.position.set(-24, 32, -18);
+    this.scene.add(this.moonLight);
+    this.scene.add(this.moonLight.target);
+
+    // Sun orb + soft corona halo
     this.sunOrb = new THREE.Mesh(
-      new THREE.SphereGeometry(5.5, 12, 12),
+      new THREE.SphereGeometry(7.2, 14, 14),
       new THREE.MeshBasicMaterial({ color: 0xfff3bf, fog: false }),
     );
+    this.sunHalo = new THREE.Mesh(
+      new THREE.SphereGeometry(12.2, 14, 14),
+      new THREE.MeshBasicMaterial({ color: 0xffd8a8, transparent: true, opacity: 0.28, fog: false }),
+    );
+    this.sunOrb.add(this.sunHalo);
     this.scene.add(this.sunOrb);
 
-    const starCount = 260;
+    // Moon orb with gentle lunar shading shader
+    this.moonOrb = new THREE.Mesh(
+      new THREE.SphereGeometry(5.6, 16, 14),
+      new THREE.ShaderMaterial({
+        fog: false,
+        vertexShader: `
+          varying vec3 vNorm;
+          varying vec3 vPos;
+          void main() {
+            vNorm = normalize(normal);
+            vPos = position;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          varying vec3 vNorm;
+          varying vec3 vPos;
+          void main() {
+            float shade = smoothstep(-0.35, 0.75, dot(vNorm, normalize(vec3(0.55, 0.45, 0.65))));
+            float maria = sin(vPos.x * 0.9 + 1.2) * cos(vPos.y * 1.1 - 0.5) * 0.12;
+            vec3 col = mix(vec3(0.52, 0.6, 0.72), vec3(0.92, 0.95, 1.0), shade) - maria;
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `,
+      }),
+    );
+    this.scene.add(this.moonOrb);
+
+    // 3D volumetric-style puffy cloud belt high above mainland & sea
+    this.cloudMat = new THREE.MeshStandardMaterial({
+      color: 0xf6f8fa,
+      roughness: 0.95,
+      metalness: 0.0,
+      transparent: true,
+      opacity: 0.88,
+      fog: false,
+    });
+    const puffGeo = new THREE.DodecahedronGeometry(1, 1);
+    const puffObj = new THREE.Object3D();
+    for (let i = 0; i < 16; i++) {
+      const puffs = 3 + (i % 3);
+      const puffParts: THREE.BufferGeometry[] = [];
+      for (let p = 0; p < puffs; p++) {
+        const rx = (p - (puffs - 1) / 2) * 5.2;
+        const rz = ((p % 2) - 0.5) * 3.4;
+        const ry = p === 1 ? 1.4 : 0;
+        const sx = 5.4 + ((i + p) % 3) * 1.8;
+        const sy = 2.2 + (p % 2) * 0.9;
+        const sz = 4.2 + ((i * 2 + p) % 3) * 1.4;
+        puffObj.position.set(rx, ry, rz);
+        puffObj.scale.set(sx, sy, sz);
+        puffObj.updateMatrix();
+        const part = puffGeo.clone();
+        part.applyMatrix4(puffObj.matrix);
+        puffParts.push(part);
+      }
+      const mergedCloudGeo = mergeGeometries(puffParts, false) ?? puffParts[0].clone();
+      puffParts.forEach((part) => part.dispose());
+      this.cloudGeos.push(mergedCloudGeo);
+
+      const cloudMesh = new THREE.Mesh(mergedCloudGeo, this.cloudMat);
+      const ox = ((i % 4) - 1.5) * 85 + ((i * 31) % 45) - 22;
+      const oz = (Math.floor(i / 4) - 1.5) * 85 + ((i * 19) % 45) - 22;
+      const oy = 56 + (i % 5) * 4.5;
+      cloudMesh.position.set(ox, oy, oz);
+      this.scene.add(cloudMesh);
+      this.cloudClusters.push({ mesh: cloudMesh, ox, oz, oy, speed: 1.4 + (i % 4) * 0.45 });
+    }
+    puffGeo.dispose();
+
+    // Twinkling night starfield shader
+    const starCount = 340;
     const starPos = new Float32Array(starCount * 3);
+    const starPhase = new Float32Array(starCount);
     for (let i = 0; i < starCount; i++) {
       const theta = Math.random() * Math.PI * 2;
-      const phi = Math.random() * Math.PI * 0.44;
-      const r = 175;
+      const phi = 0.05 + Math.random() * Math.PI * 0.43;
+      const r = 242;
       starPos[i * 3] = Math.cos(theta) * Math.cos(phi) * r;
-      starPos[i * 3 + 1] = Math.sin(phi) * r + 15;
+      starPos[i * 3 + 1] = Math.sin(phi) * r + 10;
       starPos[i * 3 + 2] = Math.sin(theta) * Math.cos(phi) * r;
+      starPhase[i] = Math.random() * Math.PI * 2;
     }
     this.starGeo = new THREE.BufferGeometry();
     this.starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+    this.starGeo.setAttribute('aPhase', new THREE.BufferAttribute(starPhase, 1));
+    this.starUniforms = {
+      uTime: { value: 0 },
+      uOpacity: { value: 0 },
+    };
     this.starPoints = new THREE.Points(
       this.starGeo,
-      new THREE.PointsMaterial({ color: 0xf1f3f5, size: 1.1, fog: false, transparent: true, opacity: 0 }),
+      new THREE.ShaderMaterial({
+        uniforms: this.starUniforms,
+        transparent: true,
+        depthWrite: false,
+        fog: false,
+        vertexShader: `
+          attribute float aPhase;
+          uniform float uTime;
+          varying float vTwinkle;
+          void main() {
+            vTwinkle = 0.55 + 0.45 * sin(uTime * 2.4 + aPhase * 3.0);
+            vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+            gl_PointSize = (2.1 + vTwinkle * 1.4);
+            gl_Position = projectionMatrix * mvPosition;
+          }
+        `,
+        fragmentShader: `
+          uniform float uOpacity;
+          varying float vTwinkle;
+          void main() {
+            float d = length(gl_PointCoord - vec2(0.5));
+            if (d > 0.5) discard;
+            float alpha = smoothstep(0.5, 0.1, d) * vTwinkle * uOpacity;
+            gl_FragColor = vec4(0.95, 0.97, 1.0, alpha);
+          }
+        `,
+      }),
     );
     this.scene.add(this.starPoints);
 
@@ -318,11 +558,19 @@ export class SurvivalEngine {
     window.addEventListener('resize', this.onResize);
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('pointerdown', this.onAudioGesture, { passive: true });
+    window.addEventListener('touchstart', this.onAudioGesture, { passive: true });
     document.addEventListener('pointerlockchange', this.onPointerLock);
     document.addEventListener('mousemove', this.onMouseMove);
     this.renderer.domElement.addEventListener('mousedown', this.onCanvasMouseDown);
     this.renderer.domElement.addEventListener('webglcontextlost', this.onContextLost);
   }
+
+  private onAudioGesture = (): void => {
+    if (this.isPlaying) {
+      this.sound.init();
+    }
+  };
 
   private onContextLost = (e: Event): void => {
     e.preventDefault();
@@ -359,7 +607,7 @@ export class SurvivalEngine {
   private onMouseMove = (e: MouseEvent): void => {
     if (!this.isPlaying || this.uiBlocked || this.isDead) return;
     if (document.pointerLockElement !== this.renderer.domElement) return;
-    const sens = 0.0022;
+    const sens = 0.0022 * this.lookSensitivity;
     this.yaw -= e.movementX * sens;
     this.pitch = THREE.MathUtils.clamp(this.pitch - e.movementY * sens, -1.42, 1.42);
   };
@@ -407,14 +655,102 @@ export class SurvivalEngine {
     }
   }
 
-  public respawnAtCamp(): void {
+  public respawnAtPosition(x: number, y: number, z: number): void {
     this.isDead = false;
-    const y = getTerrainHeight(0, 0, this.seed);
-    this.pos.set(0, y, 0);
+    this.pos.set(x, y, z);
     this.velY = 0;
     this.onGround = true;
     this.maxFallY = y;
     this.updateChunks(true);
+  }
+
+  public respawnAtCamp(): void {
+    const y = getTerrainHeight(0, 0, this.seed);
+    this.respawnAtPosition(0, y, 0);
+  }
+
+  public setGodMode(enabled: boolean): void {
+    this.godMode = enabled;
+  }
+
+  public setFlyMode(enabled: boolean): void {
+    this.flyMode = enabled;
+    this.velY = 0;
+    if (!enabled) {
+      this.maxFallY = this.pos.y;
+    }
+  }
+
+  public leaveWorld(): void {
+    this.isPlaying = false;
+    this.isDead = false;
+    this.godMode = false;
+    this.flyMode = false;
+    this.seatedBoatId = null;
+    this.seatedRole = null;
+    this.buildPreviewKind = null;
+    this.boatPreviewActive = false;
+    this.keys = {};
+    this.touchMove = { x: 0, y: 0 };
+    this.touchSprint = false;
+    this.sound.setActive(false);
+    this.exitPointerLock();
+  }
+
+  public applySettings(settings: GameSettings): void {
+    const chunkNeedsRebuild =
+      this.graphicsQuality !== settings.quality || this.shadowsEnabled !== settings.shadows;
+
+    this.graphicsQuality = settings.quality;
+    this.shadowsEnabled = settings.shadows;
+    this.showFps = Boolean(settings.showFps);
+    this.lookSensitivity = Math.max(0.4, Math.min(2.2, settings.lookSensitivity || 1.0));
+    if (!this.showFps) {
+      this.fpsFrames = 0;
+      this.fpsAccum = 0;
+    }
+
+    const maxDpr =
+      settings.quality === 'performance' ? 1 : settings.quality === 'balanced' ? 1.5 : 2;
+    this.renderer.setPixelRatio(
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, maxDpr),
+    );
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = this.container.clientHeight || window.innerHeight;
+    this.renderer.setSize(w, h);
+
+    const targetFar =
+      settings.quality === 'performance' ? 300 : settings.quality === 'balanced' ? 320 : 350;
+    if (this.camera.far !== targetFar) {
+      this.camera.far = targetFar;
+      this.camera.updateProjectionMatrix();
+    }
+
+    const useShadows = !this.isSoftwareGl && settings.shadows && settings.quality !== 'performance';
+    this.renderer.shadowMap.enabled = useShadows;
+    this.sunLight.castShadow = useShadows;
+    const nextMapSize = this.isSoftwareGl ? 512 : settings.quality === 'ultra' ? 2048 : 1024;
+    if (this.sunLight.shadow.mapSize.width !== nextMapSize) {
+      this.sunLight.shadow.mapSize.width = nextMapSize;
+      this.sunLight.shadow.mapSize.height = nextMapSize;
+      this.sunLight.shadow.map?.dispose();
+      this.sunLight.shadow.map = null;
+    }
+    this.renderer.shadowMap.needsUpdate = true;
+
+    this.chunkRadius = settings.quality === 'performance' ? 2 : 3;
+    this.chunkGrassMax =
+      settings.quality === 'performance' ? 18 : settings.quality === 'balanced' ? 38 : 64;
+
+    if (chunkNeedsRebuild) {
+      for (const chunk of this.chunks.values()) {
+        this.scene.remove(chunk.group);
+        disposeTerrainChunk(chunk);
+      }
+      this.chunks.clear();
+      this.lastChunkKey = '';
+      this.updateChunks(true);
+    }
   }
 
   public setTouchMove(x: number, y: number, sprint: boolean): void {
@@ -425,7 +761,7 @@ export class SurvivalEngine {
 
   public addLookDelta(dx: number, dy: number): void {
     if (!this.isPlaying || this.uiBlocked || this.isDead) return;
-    const sens = 0.0045;
+    const sens = 0.0045 * this.lookSensitivity;
     this.yaw -= dx * sens;
     this.pitch = THREE.MathUtils.clamp(this.pitch - dy * sens, -1.42, 1.42);
   }
@@ -436,8 +772,12 @@ export class SurvivalEngine {
 
   public triggerJump(): void {
     if (!this.isPlaying || this.uiBlocked || this.isDead) return;
+    if (this.flyMode) {
+      this.pos.y += 1.4;
+      return;
+    }
     if (this.onGround) {
-      if (this.callbacks.onStaminaUse(8)) {
+      if (this.godMode || this.callbacks.onStaminaUse(8)) {
         this.velY = 6.2;
         this.onGround = false;
       }
@@ -448,10 +788,70 @@ export class SurvivalEngine {
     if (this.heldItem === itemId) return;
     this.heldItem = itemId;
     this.rebuildViewModel();
+    if (itemId === 'wooden_boat') {
+      this.setBoatPreview(true);
+    } else if (this.boatPreviewActive) {
+      this.setBoatPreview(false);
+    }
+    if (this.isPlaying && !this.isDead) {
+      this.evaluateTarget();
+    }
+  }
+
+  public teleportTo(x: number, y: number, z: number): void {
+    this.seatedBoatId = null;
+    this.seatedRole = null;
+    this.callbacks.onBoatSeatChange(null);
+    this.pos.set(x, y, z);
+    this.velY = 0;
+    this.onGround = true;
+    this.maxFallY = y;
+    this.updateChunks(true);
+  }
+
+  public exitBoat(): void {
+    if (!this.seatedBoatId) return;
+    const boatId = this.seatedBoatId;
+    this.callbacks.onEmitBoatExit(boatId);
+    this.seatedBoatId = null;
+    this.seatedRole = null;
+    this.callbacks.onBoatSeatChange(null);
+    const groundY = Math.max(WATER_LEVEL - 0.35, getTerrainHeight(this.pos.x, this.pos.z, this.seed));
+    this.pos.y = groundY + 0.15;
+    this.velY = 0;
+    this.onGround = true;
+  }
+
+  public setBoatPreview(active: boolean): void {
+    this.boatPreviewActive = active;
+    if (active) {
+      this.buildPreviewKind = null;
+    }
+    if (this.buildGhostGroup) {
+      this.scene.remove(this.buildGhostGroup);
+      this.buildGhostGroup = null;
+    }
+    if (!active) return;
+
+    const previewMat = new THREE.MeshBasicMaterial({
+      color: 0x40c057,
+      wireframe: true,
+      transparent: true,
+      opacity: 0.72,
+    });
+    const ghost = new THREE.Group();
+    const hull = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.42, 3.2), previewMat);
+    hull.position.y = 0.22;
+    const ama = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.24, 2.3), previewMat);
+    ama.position.set(1.4, 0.16, 0);
+    ghost.add(hull, ama);
+    this.buildGhostGroup = ghost;
+    this.scene.add(ghost);
   }
 
   public setBuildPreview(kind: StructureKind | null): void {
     this.buildPreviewKind = kind;
+    this.boatPreviewActive = false;
     if (this.buildGhostGroup) {
       this.scene.remove(this.buildGhostGroup);
       this.buildGhostGroup = null;
@@ -547,31 +947,75 @@ export class SurvivalEngine {
       );
       wrap.position.set(0, 0.06, -0.1);
       this.viewModelGroup.add(wrap);
-    } else if (this.heldItem === 'coconut_bidon') {
+    } else if (this.heldItem === 'coconut_bidon' || this.heldItem === 'coconut') {
       const nut = new THREE.Mesh(new THREE.SphereGeometry(0.1, 8, 8), this.mats.coconut);
       nut.position.set(0, 0.06, -0.1);
       this.viewModelGroup.add(nut);
+    } else if (this.heldItem === 'banana') {
+      const fruit = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.024, 0.19, 6), this.mats.bananaFruit);
+      fruit.rotation.z = 0.45;
+      fruit.rotation.x = -0.35;
+      fruit.position.set(0, 0.08, -0.1);
+      this.viewModelGroup.add(fruit);
+    } else if (this.heldItem === 'cooked_meat') {
+      const steak = new THREE.Mesh(
+        new THREE.BoxGeometry(0.14, 0.06, 0.11),
+        new THREE.MeshStandardMaterial({ color: 0x7c4324, roughness: 0.65 }),
+      );
+      steak.position.set(0, 0.06, -0.1);
+      this.viewModelGroup.add(steak);
+    } else if (this.heldItem === 'herbal_brew') {
+      const bowl = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.055, 0.09, 8), this.mats.coconut);
+      bowl.position.set(0, 0.06, -0.1);
+      const tea = new THREE.Mesh(new THREE.CircleGeometry(0.068, 8), this.mats.foliageLush);
+      tea.rotation.x = -Math.PI / 2;
+      tea.position.set(0, 0.106, -0.1);
+      this.viewModelGroup.add(bowl, tea);
+    } else if (this.heldItem === 'charcoal') {
+      const coal = new THREE.Mesh(new THREE.DodecahedronGeometry(0.065, 0), this.mats.flint);
+      coal.position.set(0, 0.06, -0.09);
+      this.viewModelGroup.add(coal);
+    } else if (this.heldItem === 'wooden_boat') {
+      const hull = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.05, 0.28), this.mats.boatWood);
+      hull.position.set(0, 0.07, -0.14);
+      hull.rotation.y = 0.28;
+      const ama = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 0.22, 6), this.mats.bamboo);
+      ama.rotation.x = Math.PI / 2;
+      ama.rotation.z = 0.28;
+      ama.position.set(0.09, 0.06, -0.14);
+      this.viewModelGroup.add(hull, ama);
     }
   }
 
   public initWorld(payload: {
     playerId: string;
     seed: number;
+    spawnX?: number;
+    spawnY?: number;
+    spawnZ?: number;
+    spawnYaw?: number;
+    savedGodMode?: boolean;
     worldTime: number;
     weather: WeatherType;
     depletedNodes: string[];
     structures: WorldStructure[];
     droppedItems: DroppedItem[];
     wildlife: WildlifeEntity[];
+    boats?: WorldBoat[];
     players: RemotePlayerState[];
   }): void {
     this.sound.init();
+    this.sound.setActive(true);
     this.localPlayerId = payload.playerId;
     this.seed = payload.seed;
     this.worldTime = payload.worldTime;
     this.weather = payload.weather;
     this.isPlaying = true;
     this.isDead = false;
+    this.godMode = Boolean(payload.savedGodMode);
+    this.flyMode = false;
+    this.seatedBoatId = null;
+    this.seatedRole = null;
 
     this.depletedNodes = new Set(payload.depletedNodes);
 
@@ -582,7 +1026,11 @@ export class SurvivalEngine {
     this.chunks.clear();
     this.lastChunkKey = '';
 
-    this.pos.set(0, getTerrainHeight(0, 0, this.seed), 0);
+    const sx = payload.spawnX ?? 0;
+    const sz = payload.spawnZ ?? 0;
+    const sy = payload.spawnY ?? getTerrainHeight(sx, sz, this.seed);
+    this.pos.set(sx, sy, sz);
+    this.yaw = payload.spawnYaw ?? 0;
     this.maxFallY = this.pos.y;
     this.updateChunks(true);
 
@@ -594,6 +1042,10 @@ export class SurvivalEngine {
     this.dropMeshes.clear();
     payload.droppedItems.forEach((d) => this.addDrop(d));
 
+    for (const entry of this.boatMeshes.values()) this.scene.remove(entry.group);
+    this.boatMeshes.clear();
+    (payload.boats ?? []).forEach((b) => this.addOrUpdateBoat(b));
+
     for (const entry of this.remotePlayers.values()) this.scene.remove(entry.group);
     this.remotePlayers.clear();
     this.syncTick({
@@ -601,7 +1053,66 @@ export class SurvivalEngine {
       weather: payload.weather,
       players: payload.players,
       wildlife: payload.wildlife,
+      boats: payload.boats,
     });
+  }
+
+  public addOrUpdateBoat(boat: WorldBoat): void {
+    const existing = this.boatMeshes.get(boat.id);
+    if (!existing) {
+      const group = buildBoatGroup(boat, this.mats, this.isSoftwareGl);
+      this.scene.add(group);
+      this.boatMeshes.set(boat.id, {
+        data: boat,
+        group,
+        tx: boat.x,
+        tz: boat.z,
+        tyaw: boat.yaw,
+      });
+    } else {
+      existing.data = boat;
+      if (this.seatedBoatId !== boat.id || this.seatedRole !== 'driver') {
+        existing.tx = boat.x;
+        existing.tz = boat.z;
+        existing.tyaw = boat.yaw;
+      }
+    }
+    this.refreshLocalBoatSeat();
+  }
+
+  public removeBoat(boatId: string): void {
+    const existing = this.boatMeshes.get(boatId);
+    if (existing) {
+      this.scene.remove(existing.group);
+      this.boatMeshes.delete(boatId);
+    }
+    if (this.seatedBoatId === boatId) {
+      this.seatedBoatId = null;
+      this.seatedRole = null;
+      this.callbacks.onBoatSeatChange(null);
+    }
+  }
+
+  private refreshLocalBoatSeat(): void {
+    let nextBoatId: string | null = null;
+    let nextRole: 'driver' | 'passenger' | null = null;
+    for (const [id, entry] of this.boatMeshes) {
+      if (entry.data.driverId === this.localPlayerId) {
+        nextBoatId = id;
+        nextRole = 'driver';
+        break;
+      }
+      if (entry.data.passengerId === this.localPlayerId) {
+        nextBoatId = id;
+        nextRole = 'passenger';
+        break;
+      }
+    }
+    if (nextBoatId !== this.seatedBoatId || nextRole !== this.seatedRole) {
+      this.seatedBoatId = nextBoatId;
+      this.seatedRole = nextRole;
+      this.callbacks.onBoatSeatChange(nextRole);
+    }
   }
 
   public syncTick(payload: {
@@ -609,12 +1120,23 @@ export class SurvivalEngine {
     weather: WeatherType;
     players: RemotePlayerState[];
     wildlife: WildlifeEntity[];
+    boats?: WorldBoat[];
   }): void {
     this.worldTime = payload.worldTime;
     this.weather = payload.weather;
 
-    const isNight = this.worldTime < 6.0 || this.worldTime > 19.0;
-    this.sound.updateAtmosphere(this.weather, isNight);
+    if (payload.boats) {
+      const seenBoats = new Set<string>();
+      for (const b of payload.boats) {
+        seenBoats.add(b.id);
+        this.addOrUpdateBoat(b);
+      }
+      for (const id of this.boatMeshes.keys()) {
+        if (!seenBoats.has(id)) {
+          this.removeBoat(id);
+        }
+      }
+    }
 
     const me = payload.players.find((p) => p.id === this.localPlayerId);
     this.localAllyIds = new Set(me?.allyIds ?? []);
@@ -624,9 +1146,20 @@ export class SurvivalEngine {
       if (p.id === this.localPlayerId) continue;
       seenPlayers.add(p.id);
       const isAlly = this.localAllyIds.has(p.id);
+      const isSleeping = Boolean(p.isSleeping);
+      const godMode = Boolean(p.godMode);
       const existing = this.remotePlayers.get(p.id);
       if (!existing) {
-        const group = buildRemotePlayerGroup(p.name, p.color, isAlly, p.hp);
+        const group = buildRemotePlayerGroup(
+          p.name,
+          p.color,
+          isAlly,
+          p.hp,
+          p.isAdmin,
+          this.isSoftwareGl,
+          isSleeping,
+          godMode,
+        );
         group.position.set(p.x, p.y, p.z);
         this.scene.add(group);
         this.remotePlayers.set(p.id, {
@@ -644,7 +1177,17 @@ export class SurvivalEngine {
         existing.tz = p.z;
         existing.tyaw = p.yaw;
         existing.group.visible = !p.isDead;
-        updateRemotePlayerVisuals(existing.group, p.name, p.color, isAlly, p.hp, p.heldItem);
+        updateRemotePlayerVisuals(
+          existing.group,
+          p.name,
+          p.color,
+          isAlly,
+          p.hp,
+          p.heldItem,
+          p.isAdmin,
+          isSleeping,
+          godMode,
+        );
       }
     }
     for (const [id, entry] of this.remotePlayers) {
@@ -659,7 +1202,7 @@ export class SurvivalEngine {
       seenWildlife.add(w.id);
       const existing = this.wildlifeMeshes.get(w.id);
       if (!existing) {
-        const group = buildWildlifeGroup(w.kind, this.mats);
+        const group = buildWildlifeGroup(w.kind, this.mats, this.isSoftwareGl);
         group.position.set(w.x, w.y, w.z);
         group.rotation.y = w.yaw;
         this.scene.add(group);
@@ -759,6 +1302,23 @@ export class SurvivalEngine {
     if (!this.isPlaying || this.uiBlocked || this.isDead) return;
     this.sound.init();
 
+    if (this.boatPreviewActive && this.buildGhostGroup) {
+      if (!this.buildGhostValid) {
+        this.callbacks.onStatusToast('Aim at ocean or river shoreline to launch canoe.');
+        return;
+      }
+      if (!this.callbacks.onConsumeItem('wooden_boat', 1)) {
+        this.setBoatPreview(false);
+        return;
+      }
+      const gx = this.buildGhostGroup.position.x;
+      const gz = this.buildGhostGroup.position.z;
+      this.callbacks.onEmitBoatPlace(gx, gz, this.yaw);
+      this.sound.playSplash();
+      this.setBoatPreview(false);
+      return;
+    }
+
     if (this.buildPreviewKind && this.buildGhostGroup) {
       if (!this.buildGhostValid) {
         this.callbacks.onStatusToast('Cannot place structure underwater.');
@@ -770,6 +1330,12 @@ export class SurvivalEngine {
       this.callbacks.onEmitPlaceStructure(this.buildPreviewKind, gx, gy, gz, this.yaw);
       this.sound.playCraft();
       this.setBuildPreview(null);
+      return;
+    }
+
+    if (this.heldItem && ITEMS[this.heldItem]?.consumable) {
+      this.callbacks.onUseConsumable(this.heldItem);
+      this.swingTimer = 0.28;
       return;
     }
 
@@ -823,17 +1389,33 @@ export class SurvivalEngine {
     }
 
     if (target.type === 'node' && target.id) {
-      if (!this.callbacks.onStaminaUse(4)) return;
       const found = this.findNodeById(target.id);
       if (!found) return;
       const { node, mesh } = found;
 
+      if (!canToolHarvestNode(node.kind, this.heldItem)) {
+        this.sound.playRustle();
+        this.callbacks.onStatusToast(
+          node.kind === 'rock'
+            ? 'Equip a Stone Axe or Blade — bare hands cannot chip boulders!'
+            : 'Equip a Stone Axe or Blade — bare hands cannot cut trees or bamboo!',
+        );
+        return;
+      }
+
+      if (!this.callbacks.onStaminaUse(4)) return;
+
       if (node.kind === 'rock') {
         this.sound.playRockHit();
         this.spawnHitBurst(node.x, node.y + 0.6, node.z, 0xadb5bd);
-      } else if (node.kind === 'bush' || node.kind === 'stick_pile') {
+      } else if (node.kind === 'bush' || node.kind === 'stick_pile' || node.kind === 'stone_pile') {
         this.sound.playRustle();
-        this.spawnHitBurst(node.x, node.y + 0.4, node.z, 0x69db7c);
+        this.spawnHitBurst(
+          node.x,
+          node.y + 0.4,
+          node.z,
+          node.kind === 'stone_pile' ? 0xadb5bd : 0x69db7c,
+        );
       } else {
         this.sound.playChop();
         this.spawnHitBurst(node.x, node.y + 1.1, node.z, 0xc9965b);
@@ -844,13 +1426,9 @@ export class SurvivalEngine {
         mesh.rotation.z = 0;
       }, 90);
 
-      const dmg =
-        this.heldItem === 'stone_axe'
-          ? 2
-          : this.heldItem === 'stone_blade' || this.heldItem === 'wooden_spear'
-            ? 1.5
-            : 1;
-      const curHp = this.localNodeHp.get(node.id) ?? node.maxHp;
+      const dmg = getHarvestDamage(node.kind, this.heldItem);
+      const maxHp = getNodeMaxHp(node.kind);
+      const curHp = this.localNodeHp.get(node.id) ?? maxHp;
       const nextHp = curHp - dmg;
       this.callbacks.onEmitNodeHit(node.id, dmg);
 
@@ -870,8 +1448,20 @@ export class SurvivalEngine {
     if (!this.isPlaying || this.uiBlocked || this.isDead) return;
     this.sound.init();
 
+    if (this.seatedBoatId) {
+      this.exitBoat();
+      this.sound.playSplash();
+      return;
+    }
+
     const target = this.currentTarget;
     if (!target) return;
+
+    if (target.type === 'boat' && target.id) {
+      this.callbacks.onEmitBoatBoard(target.id);
+      this.sound.playSplash();
+      return;
+    }
 
     if (target.type === 'player' && target.id && !target.isAlly) {
       this.callbacks.onEmitAllyInvite(target.id);
@@ -902,6 +1492,7 @@ export class SurvivalEngine {
         found &&
         (found.node.kind === 'bush' ||
           found.node.kind === 'stick_pile' ||
+          found.node.kind === 'stone_pile' ||
           found.node.kind === 'banana' ||
           found.node.kind === 'ruin_crate')
       ) {
@@ -973,12 +1564,14 @@ export class SurvivalEngine {
     const pcx = Math.floor(this.pos.x / CHUNK_SIZE);
     const pcz = Math.floor(this.pos.z / CHUNK_SIZE);
     const key = `${pcx}_${pcz}`;
-    if (!force && key === this.lastChunkKey) return;
+    if (!force && key === this.lastChunkKey && !this.chunksPending) return;
     this.lastChunkKey = key;
 
-    // 9x9 = 81 chunks (288m x 288m active 3D island horizon)
-    const radius = 4;
+    const radius = this.chunkRadius;
+    const useShadows =
+      !this.isSoftwareGl && this.shadowsEnabled && this.graphicsQuality !== 'performance';
     const wanted = new Set<string>();
+    const missing: Array<{ cx: number; cz: number; ck: string; distSq: number }> = [];
 
     for (let dx = -radius; dx <= radius; dx++) {
       for (let dz = -radius; dz <= radius; dz++) {
@@ -987,22 +1580,34 @@ export class SurvivalEngine {
         const ck = `${cx}_${cz}`;
         wanted.add(ck);
         if (!this.chunks.has(ck)) {
-          const nodes = generateChunkNodes(cx, cz, this.seed);
-          const chunk = buildTerrainChunk(
-            cx,
-            cz,
-            this.seed,
-            nodes,
-            this.depletedNodes,
-            this.geos,
-            this.mats,
-            this.isSoftwareGl,
-          );
-          this.chunks.set(ck, chunk);
-          this.scene.add(chunk.group);
+          missing.push({ cx, cz, ck, distSq: dx * dx + dz * dz });
         }
       }
     }
+
+    if (missing.length > 1) {
+      missing.sort((a, b) => a.distSq - b.distSq);
+    }
+    const budget = force ? missing.length : 2;
+    const buildCount = Math.min(missing.length, budget);
+    for (let i = 0; i < buildCount; i++) {
+      const { cx, cz, ck } = missing[i];
+      const nodes = generateChunkNodes(cx, cz, this.seed);
+      const chunk = buildTerrainChunk(
+        cx,
+        cz,
+        this.seed,
+        nodes,
+        this.depletedNodes,
+        this.geos,
+        this.mats,
+        this.isSoftwareGl,
+        { grassMax: this.chunkGrassMax, enableShadows: useShadows },
+      );
+      this.chunks.set(ck, chunk);
+      this.scene.add(chunk.group);
+    }
+    this.chunksPending = missing.length > buildCount;
 
     for (const [ck, chunk] of this.chunks) {
       if (!wanted.has(ck)) {
@@ -1015,48 +1620,121 @@ export class SurvivalEngine {
 
   private updateAtmosphere(dt: number, elapsed: number): void {
     const sunAngle = ((this.worldTime - 6) / 12.5) * Math.PI;
+    const moonAngle = sunAngle + Math.PI;
     const isDay = this.worldTime >= 5.5 && this.worldTime <= 19.0;
     const daySin = Math.max(0, Math.sin(sunAngle));
+    const nightSin = Math.max(0, Math.sin(moonAngle));
+    const nightFactor = isDay ? Math.max(0, 1 - daySin * 3.0) : 1.0;
 
     if (this.weather === 'rain') {
-      _tmpColor.copy(_skyRain).lerp(_skyNight, isDay ? 0.15 : 0.82);
-      this.fog.density = THREE.MathUtils.damp(this.fog.density, 0.02, 1.5, dt);
+      this.skyUniforms.uHorizon.value.lerp(_skyRain, 0.06);
+      this.skyUniforms.uZenith.value.lerp(_zenithRain, 0.06);
+      this.fog.density = THREE.MathUtils.damp(this.fog.density, 0.0135, 1.5, dt);
     } else if (isDay) {
       const duskFactor = Math.max(0, 1 - daySin * 2.1);
-      _tmpColor.copy(_skyDay).lerp(_skySunset, duskFactor * 0.7);
-      this.fog.density = THREE.MathUtils.damp(this.fog.density, 0.0095, 1.5, dt);
+      this.skyUniforms.uHorizon.value.copy(_skyDay).lerp(_skySunset, duskFactor * 0.72);
+      this.skyUniforms.uZenith.value.copy(_zenithDay).lerp(_zenithSunset, duskFactor * 0.75);
+      this.fog.density = THREE.MathUtils.damp(this.fog.density, 0.0052, 1.5, dt);
     } else {
-      _tmpColor.copy(_skyNight);
-      this.fog.density = THREE.MathUtils.damp(this.fog.density, 0.017, 1.5, dt);
+      this.skyUniforms.uHorizon.value.lerp(_skyNight, 0.06);
+      this.skyUniforms.uZenith.value.lerp(_zenithNight, 0.06);
+      this.fog.density = THREE.MathUtils.damp(this.fog.density, 0.0115, 1.5, dt);
     }
 
-    (this.scene.background as THREE.Color).lerp(_tmpColor, 0.05);
-    this.fog.color.copy(this.scene.background as THREE.Color);
+    this.skyUniforms.uNightFactor.value = THREE.MathUtils.damp(
+      this.skyUniforms.uNightFactor.value,
+      nightFactor,
+      2.5,
+      dt,
+    );
 
-    const weatherDim = this.weather === 'rain' ? 0.45 : this.weather === 'overcast' ? 0.72 : 1.0;
-    this.sunLight.intensity = (0.2 + daySin * 1.65) * weatherDim;
-    this.hemiLight.intensity = (0.3 + daySin * 0.55) * weatherDim;
+    const sunDirX = Math.cos(sunAngle) * 0.85;
+    const sunDirY = Math.sin(sunAngle) * 0.85;
+    const sunDirZ = 0.34;
+    this.skyUniforms.uSunDir.value.set(sunDirX, sunDirY, sunDirZ).normalize();
+
+    const moonDirX = Math.cos(moonAngle) * 0.85;
+    const moonDirY = Math.sin(moonAngle) * 0.85;
+    const moonDirZ = -0.32;
+    this.skyUniforms.uMoonDir.value.set(moonDirX, moonDirY, moonDirZ).normalize();
+
+    (this.scene.background as THREE.Color).copy(this.skyUniforms.uHorizon.value);
+    this.fog.color.copy(this.skyUniforms.uHorizon.value);
+    this.skyDome.position.copy(this.camera.position);
+
+    const weatherDim = this.weather === 'rain' ? 0.48 : this.weather === 'overcast' ? 0.75 : 1.0;
+    this.sunLight.intensity = (0.18 + daySin * 1.82) * weatherDim;
+    this.moonLight.intensity = (isDay ? 0 : 0.28 + nightSin * 0.34) * (this.weather === 'rain' ? 0.4 : 1.0);
+    this.hemiLight.intensity = (0.36 + daySin * 0.58) * weatherDim;
 
     this.sunLight.position.set(
-      this.pos.x + Math.cos(sunAngle) * 38,
-      this.pos.y + Math.max(8, Math.sin(sunAngle) * 42),
-      this.pos.z + 20,
+      this.pos.x + Math.cos(sunAngle) * 44,
+      this.pos.y + Math.max(9, Math.sin(sunAngle) * 48),
+      this.pos.z + 22,
     );
     this.sunLight.target.position.copy(this.pos);
     this.sunLight.target.updateMatrixWorld();
 
-    // Update sky sun orb & night stars
-    this.sunOrb.visible = isDay && this.weather !== 'rain';
-    this.sunOrb.position.set(
-      this.pos.x + Math.cos(sunAngle) * 150,
-      this.pos.y + Math.sin(sunAngle) * 140,
-      this.pos.z + 65,
+    this.moonLight.position.set(
+      this.pos.x + Math.cos(moonAngle) * 40,
+      this.pos.y + Math.max(10, Math.sin(moonAngle) * 42),
+      this.pos.z - 20,
     );
-    this.starPoints.position.set(this.pos.x, this.pos.y, this.pos.z);
-    (this.starPoints.material as THREE.PointsMaterial).opacity = isDay ? 0 : 0.85;
+    this.moonLight.target.position.copy(this.pos);
+    this.moonLight.target.updateMatrixWorld();
 
-    // Gentle water shimmer
-    this.mats.water.map?.offset.set(elapsed * 0.02, elapsed * 0.014);
+    // Update Sun, Moon & Twinkling Stars
+    this.sunOrb.visible = sunDirY > -0.05 && this.weather !== 'rain';
+    this.sunOrb.position.set(
+      this.pos.x + this.skyUniforms.uSunDir.value.x * 225,
+      this.pos.y + this.skyUniforms.uSunDir.value.y * 225,
+      this.pos.z + this.skyUniforms.uSunDir.value.z * 225,
+    );
+
+    this.moonOrb.visible = moonDirY > -0.08 && this.weather !== 'rain';
+    this.moonOrb.position.set(
+      this.pos.x + this.skyUniforms.uMoonDir.value.x * 220,
+      this.pos.y + this.skyUniforms.uMoonDir.value.y * 220,
+      this.pos.z + this.skyUniforms.uMoonDir.value.z * 220,
+    );
+
+    this.starPoints.position.set(this.pos.x, this.pos.y, this.pos.z);
+    this.starUniforms.uTime.value = elapsed;
+    this.starUniforms.uOpacity.value =
+      this.weather === 'rain' ? 0.0 : nightFactor * 0.92;
+
+    // Update drifting 3D cloud clusters tinted to sky phase
+    if (this.weather === 'rain') {
+      this.cloudMat.color.lerp(_cloudRain, 0.05);
+      this.cloudMat.opacity = 0.72;
+    } else if (!isDay) {
+      this.cloudMat.color.lerp(_cloudNight, 0.05);
+      this.cloudMat.opacity = 0.55;
+    } else {
+      const duskFactor = Math.max(0, 1 - daySin * 2.1);
+      this.cloudMat.color.copy(_cloudDay).lerp(_cloudSunset, duskFactor * 0.65);
+      this.cloudMat.opacity = 0.88;
+    }
+    const cloudSpan = 340;
+    for (const c of this.cloudClusters) {
+      c.ox += c.speed * dt;
+      // Wrap smoothly relative to player so clouds always surround the horizon
+      let wx = ((c.ox - this.pos.x + cloudSpan / 2) % cloudSpan + cloudSpan) % cloudSpan - cloudSpan / 2 + this.pos.x;
+      let wz = ((c.oz - this.pos.z + cloudSpan / 2) % cloudSpan + cloudSpan) % cloudSpan - cloudSpan / 2 + this.pos.z;
+      c.mesh.position.set(wx, c.oy, wz);
+    }
+
+    // Gentle ocean & river shader wave animation + texture pan
+    this.mats.water.map?.offset.set(elapsed * 0.022, elapsed * 0.016);
+    const waterShader = this.mats.water.userData.shader as
+      | { uniforms?: { uTime?: { value: number }; uSunDir?: { value: THREE.Vector3 } } }
+      | undefined;
+    if (waterShader?.uniforms) {
+      if (waterShader.uniforms.uTime) waterShader.uniforms.uTime.value = elapsed;
+      if (waterShader.uniforms.uSunDir) {
+        waterShader.uniforms.uSunDir.value.copy(this.skyUniforms.uSunDir.value);
+      }
+    }
 
     // Rain particles
     this.rainPoints.visible = this.weather === 'rain';
@@ -1106,6 +1784,8 @@ export class SurvivalEngine {
         }
       }
     }
+
+    this.sound.updateAmbient(dt, this.worldTime, this.weather, this.isPlaying);
   }
 
   private evaluateTarget(): void {
@@ -1113,6 +1793,32 @@ export class SurvivalEngine {
     const eyeX = this.camera.position.x;
     const eyeY = this.camera.position.y;
     const eyeZ = this.camera.position.z;
+
+    if (this.seatedBoatId) {
+      const boat = this.boatMeshes.get(this.seatedBoatId)?.data;
+      const roleLabel = this.seatedRole === 'driver' ? 'Helmsman (WASD to Sail)' : 'Passenger Seat';
+      const riders = (boat?.driverId ? 1 : 0) + (boat?.passengerId ? 1 : 0);
+      this.commitTarget({
+        type: 'boat',
+        id: this.seatedBoatId,
+        title: `Outrigger Canoe (${riders}/2 Riders)`,
+        subtitle: `${roleLabel} · [E] Exit Canoe`,
+        canInteract: true,
+        canHit: false,
+      });
+      return;
+    }
+
+    if (this.boatPreviewActive) {
+      this.commitTarget({
+        type: 'build',
+        title: 'Launch Outrigger Canoe',
+        subtitle: 'Aim at river/sea & Click to launch · Switch slot to cancel',
+        canInteract: true,
+        canHit: true,
+      });
+      return;
+    }
 
     if (this.buildPreviewKind) {
       this.commitTarget({
@@ -1128,12 +1834,42 @@ export class SurvivalEngine {
     let bestScore = Infinity;
     let bestTarget: TargetPrompt | null = null;
 
-    // 1. Check nearby Survivors (Allies vs Non-Allies)
-    for (const [id, entry] of this.remotePlayers) {
-      if (entry.data.isDead) continue;
+    // 0. Check 2-player Outrigger Canoes (5.0m)
+    for (const [id, entry] of this.boatMeshes) {
       _vec3B.set(
         entry.group.position.x - eyeX,
-        entry.group.position.y + 1.15 - eyeY,
+        entry.group.position.y + 0.4 - eyeY,
+        entry.group.position.z - eyeZ,
+      );
+      const dist = _vec3B.length();
+      if (dist > 5.0) continue;
+      _vec3B.divideScalar(dist);
+      if (_vec3A.dot(_vec3B) > 0.78 && dist < bestScore) {
+        bestScore = dist;
+        const riders = (entry.data.driverId ? 1 : 0) + (entry.data.passengerId ? 1 : 0);
+        const seatText = !entry.data.driverId
+          ? '[E] Board Driver Seat'
+          : !entry.data.passengerId
+            ? '[E] Board Passenger Seat'
+            : 'Boat Full (2/2 Riders)';
+        bestTarget = {
+          type: 'boat',
+          id,
+          title: `Outrigger Canoe (${riders}/2)`,
+          subtitle: seatText,
+          canInteract: riders < 2,
+          canHit: false,
+        };
+      }
+    }
+
+    // 1. Check nearby Survivors (Allies vs Non-Allies vs Sleepers)
+    for (const [id, entry] of this.remotePlayers) {
+      if (entry.data.isDead) continue;
+      const isSleeping = Boolean(entry.data.isSleeping);
+      _vec3B.set(
+        entry.group.position.x - eyeX,
+        entry.group.position.y + (isSleeping ? 0.35 : 1.15) - eyeY,
         entry.group.position.z - eyeZ,
       );
       const dist = _vec3B.length();
@@ -1146,11 +1882,19 @@ export class SurvivalEngine {
           type: 'player',
           id,
           isAlly,
-          title: isAlly ? `Ally · ${entry.data.name}` : `Survivor · ${entry.data.name}`,
-          subtitle: isAlly
-            ? 'Friendly Fire Protected (Cannot Hit)'
-            : '[E] Invite to Ally · [Click] Attack',
-          canInteract: !isAlly,
+          title: isSleeping
+            ? `Sleeper · ${entry.data.name}`
+            : isAlly
+              ? `Ally · ${entry.data.name}`
+              : `Survivor · ${entry.data.name}`,
+          subtitle: isSleeping
+            ? entry.data.godMode
+              ? 'Offline Sleeper (Godmode Protected)'
+              : 'Offline Sleeper · [Click] Attack'
+            : isAlly
+              ? 'Friendly Fire Protected (Cannot Hit)'
+              : '[E] Invite to Ally · [Click] Attack',
+          canInteract: !isAlly && !isSleeping,
           canHit: !isAlly,
         };
       }
@@ -1257,21 +2001,28 @@ export class SurvivalEngine {
               rock: 'River Flint Outcrop',
               bush: 'Molineria Herb Bush',
               stick_pile: 'Fallen Branches',
+              stone_pile: 'Loose River Stones',
               bamboo: 'Bamboo Clump',
               ruin_crate: 'Expedition Supply Crate',
             };
             const quick =
               node.kind === 'bush' ||
               node.kind === 'stick_pile' ||
+              node.kind === 'stone_pile' ||
               node.kind === 'banana' ||
               node.kind === 'ruin_crate';
+            const canHit = canToolHarvestNode(node.kind, this.heldItem);
             bestTarget = {
               type: 'node',
               id: node.id,
               title: labels[node.kind] || 'Resource',
-              subtitle: quick ? 'Gather / Open [Click / E]' : 'Chop / Mine [Click]',
+              subtitle: quick
+                ? 'Gather / Open [Click / E]'
+                : canHit
+                  ? 'Chop / Mine [Click]'
+                  : 'Requires Stone Axe or Blade',
               canInteract: quick,
-              canHit: true,
+              canHit,
             };
           }
         }
@@ -1319,17 +2070,97 @@ export class SurvivalEngine {
       (this.keys['KeyA'] || this.keys['ArrowLeft'] ? 1 : 0) +
       this.touchMove.x;
 
+    // Seated inside 2-player Outrigger Canoe
+    const seatedEntry = this.seatedBoatId ? this.boatMeshes.get(this.seatedBoatId) : undefined;
+    if (seatedEntry && this.seatedRole) {
+      if (this.seatedRole === 'driver') {
+        const targetSpeed = forwardInput > 0.08 ? 11.2 : forwardInput < -0.08 ? -4.2 : 0;
+        seatedEntry.data.speed = THREE.MathUtils.damp(seatedEntry.data.speed, targetSpeed, 4.0, dt);
+        if (Math.abs(strafeInput) > 0.05) {
+          seatedEntry.tyaw -= strafeInput * 1.45 * dt;
+          seatedEntry.data.yaw = seatedEntry.tyaw;
+        }
+        const moveDist = seatedEntry.data.speed * dt;
+        const nx = seatedEntry.tx - Math.sin(seatedEntry.tyaw) * moveDist;
+        const nz = seatedEntry.tz - Math.cos(seatedEntry.tyaw) * moveDist;
+        const gh = getTerrainHeight(nx, nz, this.seed);
+        if (gh < WATER_LEVEL + 0.35) {
+          seatedEntry.tx = nx;
+          seatedEntry.tz = nz;
+          seatedEntry.data.x = nx;
+          seatedEntry.data.z = nz;
+        } else {
+          seatedEntry.data.speed = 0;
+        }
+        const nowDrive = performance.now();
+        if (nowDrive - this.lastBoatDriveEmit > 85) {
+          this.lastBoatDriveEmit = nowDrive;
+          this.callbacks.onEmitBoatDrive(
+            seatedEntry.data.id,
+            seatedEntry.tx,
+            seatedEntry.tz,
+            seatedEntry.tyaw,
+            seatedEntry.data.speed,
+          );
+        }
+      }
+
+      const seatZ = this.seatedRole === 'driver' ? -0.58 : 0.65;
+      const cosB = Math.cos(seatedEntry.group.rotation.y);
+      const sinB = Math.sin(seatedEntry.group.rotation.y);
+      this.pos.x = seatedEntry.group.position.x + sinB * seatZ;
+      this.pos.z = seatedEntry.group.position.z + cosB * seatZ;
+      this.pos.y = seatedEntry.group.position.y + 0.25;
+      this.velY = 0;
+      this.onGround = true;
+      this.camera.position.set(this.pos.x, this.pos.y + 1.15, this.pos.z);
+      this.camera.rotation.set(this.pitch, this.yaw, 0, 'YXZ');
+      this.updateChunks(false);
+      this.callbacks.onPositionUpdate(this.pos.x, this.pos.y, this.pos.z, this.yaw, false);
+
+      const now = performance.now();
+      if (now - this.lastEmitTime > 85) {
+        this.lastEmitTime = now;
+        this.callbacks.onEmitMove({
+          x: this.pos.x,
+          y: this.pos.y,
+          z: this.pos.z,
+          yaw: this.yaw,
+          pitch: this.pitch,
+          heldItem: this.heldItem,
+          actionState: 'idle',
+        });
+      }
+      return;
+    }
+
     const wantsMove = Math.abs(forwardInput) > 0.05 || Math.abs(strafeInput) > 0.05;
     const wantsSprint =
       (Boolean(this.keys['ShiftLeft'] || this.keys['ShiftRight']) ||
         this.touchSprint ||
         this.isSprinting) &&
       wantsMove;
-    const sprinting = wantsSprint && this.callbacks.onStaminaUse(dt * 15);
+    const sprinting = wantsSprint && (this.godMode || this.flyMode || this.callbacks.onStaminaUse(dt * 15));
 
     const groundH = getTerrainHeight(this.pos.x, this.pos.z, this.seed);
-    const inWater = groundH < WATER_LEVEL - 0.05;
-    const baseSpeed = inWater ? 3.2 : sprinting ? 7.8 : 4.8;
+    const inWater = !this.flyMode && groundH < WATER_LEVEL - 0.1;
+    const swimming = !this.flyMode && groundH < WATER_LEVEL - 0.65;
+    if (!this.wasInWater && swimming) {
+      this.sound.playSplash();
+    }
+    this.wasInWater = swimming;
+
+    const baseSpeed = this.flyMode
+      ? sprinting
+        ? 22.0
+        : 13.5
+      : swimming
+        ? 3.8
+        : inWater
+          ? 3.5
+          : sprinting
+            ? 7.8
+            : 4.8;
 
     if (wantsMove) {
       const sinY = Math.sin(this.yaw);
@@ -1341,17 +2172,19 @@ export class SurvivalEngine {
       const nz = this.pos.z + (moveZ / len) * baseSpeed * dt;
 
       let blocked = false;
-      const pcx = Math.floor(nx / CHUNK_SIZE);
-      const pcz = Math.floor(nz / CHUNK_SIZE);
-      const chunk = this.chunks.get(`${pcx}_${pcz}`);
-      if (chunk) {
-        for (const node of chunk.nodes) {
-          if (this.depletedNodes.has(node.id)) continue;
-          if (node.kind === 'tree' || node.kind === 'palm' || node.kind === 'rock') {
-            const radius = node.kind === 'tree' ? 0.72 : node.kind === 'rock' ? 0.85 : 0.52;
-            if (Math.hypot(nx - node.x, nz - node.z) < radius) {
-              blocked = true;
-              break;
+      if (!this.flyMode) {
+        const pcx = Math.floor(nx / CHUNK_SIZE);
+        const pcz = Math.floor(nz / CHUNK_SIZE);
+        const chunk = this.chunks.get(`${pcx}_${pcz}`);
+        if (chunk) {
+          for (const node of chunk.nodes) {
+            if (this.depletedNodes.has(node.id)) continue;
+            if (node.kind === 'tree' || node.kind === 'palm' || node.kind === 'rock') {
+              const radius = node.kind === 'tree' ? 0.72 : node.kind === 'rock' ? 0.85 : 0.52;
+              if (Math.hypot(nx - node.x, nz - node.z) < radius) {
+                blocked = true;
+                break;
+              }
             }
           }
         }
@@ -1361,17 +2194,26 @@ export class SurvivalEngine {
         this.pos.x = nx;
         this.pos.z = nz;
       }
-      this.bobPhase += dt * (sprinting ? 12 : 8);
+      this.bobPhase += dt * (swimming ? 6.5 : sprinting ? 12 : 8);
     }
 
-    const newGround = Math.max(WATER_LEVEL - 0.85, getTerrainHeight(this.pos.x, this.pos.z, this.seed));
-    if (!this.onGround) {
+    const newGround = Math.max(WATER_LEVEL - 0.65, getTerrainHeight(this.pos.x, this.pos.z, this.seed));
+    if (this.flyMode) {
+      const ascend = (this.keys['Space'] ? 1 : 0) - (this.keys['KeyC'] ? 1 : 0);
+      if (ascend !== 0) {
+        this.pos.y += ascend * 10.5 * dt;
+      }
+      this.pos.y = Math.max(newGround, this.pos.y);
+      this.velY = 0;
+      this.onGround = false;
+      this.maxFallY = this.pos.y;
+    } else if (!this.onGround) {
       this.velY -= 17.5 * dt;
       this.pos.y += this.velY * dt;
       if (this.pos.y > this.maxFallY) this.maxFallY = this.pos.y;
       if (this.pos.y <= newGround) {
         const dropHeight = this.maxFallY - newGround;
-        if (dropHeight > 5.4 && !inWater) {
+        if (dropHeight > 5.4 && !inWater && !this.godMode) {
           this.callbacks.onFallDamage(Math.round((dropHeight - 4.8) * 8));
         }
         this.pos.y = newGround;
@@ -1380,12 +2222,13 @@ export class SurvivalEngine {
         this.maxFallY = newGround;
       }
     } else {
-      this.pos.y = newGround;
+      this.pos.y = THREE.MathUtils.damp(this.pos.y, newGround, 14, dt);
       this.maxFallY = newGround;
     }
 
+    const swimBob = swimming ? Math.sin(this.clock.elapsedTime * 2.8) * 0.05 : 0;
     const eyeBob = wantsMove && this.onGround ? Math.sin(this.bobPhase) * 0.045 : 0;
-    this.camera.position.set(this.pos.x, this.pos.y + 1.68 + eyeBob, this.pos.z);
+    this.camera.position.set(this.pos.x, this.pos.y + 1.68 + eyeBob + swimBob, this.pos.z);
     this.camera.rotation.set(this.pitch, this.yaw, 0, 'YXZ');
 
     if (this.swingTimer > 0) {
@@ -1407,13 +2250,14 @@ export class SurvivalEngine {
       );
     }
 
-    if (this.buildGhostGroup && this.buildPreviewKind) {
-      const gx = this.pos.x - Math.sin(this.yaw) * 3.2;
-      const gz = this.pos.z - Math.cos(this.yaw) * 3.2;
+    if (this.buildGhostGroup && (this.buildPreviewKind || this.boatPreviewActive)) {
+      const dist = this.boatPreviewActive ? 4.2 : 3.2;
+      const gx = this.pos.x - Math.sin(this.yaw) * dist;
+      const gz = this.pos.z - Math.cos(this.yaw) * dist;
       const gy = getTerrainHeight(gx, gz, this.seed);
-      this.buildGhostGroup.position.set(gx, gy, gz);
+      this.buildGhostGroup.position.set(gx, this.boatPreviewActive ? Math.max(WATER_LEVEL, gy) : gy, gz);
       this.buildGhostGroup.rotation.y = this.yaw;
-      this.buildGhostValid = gy > WATER_LEVEL + 0.1;
+      this.buildGhostValid = this.boatPreviewActive ? gy <= WATER_LEVEL + 0.85 : gy > WATER_LEVEL + 0.1;
       const colorHex = this.buildGhostValid ? 0x40c057 : 0xfa5252;
       this.buildGhostGroup.traverse((child) => {
         if ((child as THREE.Mesh).isMesh) {
@@ -1442,13 +2286,51 @@ export class SurvivalEngine {
   }
 
   private updateEntitiesInterpolation(dt: number, elapsed: number): void {
-    for (const entry of this.remotePlayers.values()) {
+    for (const entry of this.boatMeshes.values()) {
       entry.group.position.x = THREE.MathUtils.damp(entry.group.position.x, entry.tx, 10, dt);
-      entry.group.position.y = THREE.MathUtils.damp(entry.group.position.y, entry.ty, 10, dt);
       entry.group.position.z = THREE.MathUtils.damp(entry.group.position.z, entry.tz, 10, dt);
-      entry.group.rotation.y = entry.tyaw + Math.PI;
+      entry.group.position.y = WATER_LEVEL + 0.04 + Math.sin(elapsed * 2.2 + entry.tx * 0.4) * 0.035;
+      entry.group.rotation.y = entry.tyaw;
+      entry.group.rotation.z = Math.sin(elapsed * 1.9 + entry.tz * 0.3) * 0.028;
 
-      const moving = entry.data.actionState === 'walk' || entry.data.actionState === 'sprint';
+      const paddle = entry.group.getObjectByName('paddle');
+      if (paddle) {
+        const speedAbs = Math.abs(entry.data.speed);
+        paddle.rotation.x = speedAbs > 0.6 ? Math.sin(elapsed * 8) * 0.45 : 0;
+      }
+    }
+
+    for (const [pid, entry] of this.remotePlayers) {
+      let seatedBoat: { group: THREE.Group; seatZ: number } | null = null;
+      for (const b of this.boatMeshes.values()) {
+        if (b.data.driverId === pid) {
+          seatedBoat = { group: b.group, seatZ: -0.58 };
+          break;
+        }
+        if (b.data.passengerId === pid) {
+          seatedBoat = { group: b.group, seatZ: 0.65 };
+          break;
+        }
+      }
+
+      if (seatedBoat) {
+        const cosB = Math.cos(seatedBoat.group.rotation.y);
+        const sinB = Math.sin(seatedBoat.group.rotation.y);
+        entry.group.position.x = seatedBoat.group.position.x + sinB * seatedBoat.seatZ;
+        entry.group.position.z = seatedBoat.group.position.z + cosB * seatedBoat.seatZ;
+        entry.group.position.y = seatedBoat.group.position.y + 0.16;
+        entry.group.rotation.y = seatedBoat.group.rotation.y + Math.PI;
+      } else {
+        entry.group.position.x = THREE.MathUtils.damp(entry.group.position.x, entry.tx, 10, dt);
+        entry.group.position.y = THREE.MathUtils.damp(entry.group.position.y, entry.ty, 10, dt);
+        entry.group.position.z = THREE.MathUtils.damp(entry.group.position.z, entry.tz, 10, dt);
+        entry.group.rotation.y = entry.tyaw + Math.PI;
+      }
+
+      const moving =
+        !seatedBoat &&
+        !entry.data.isSleeping &&
+        (entry.data.actionState === 'walk' || entry.data.actionState === 'sprint');
       const amp = moving ? 0.55 : 0;
       const legL = entry.group.getObjectByName('legL');
       const legR = entry.group.getObjectByName('legR');
@@ -1459,7 +2341,7 @@ export class SurvivalEngine {
       }
       if (armR) {
         armR.rotation.x =
-          entry.data.actionState === 'swing'
+          !entry.data.isSleeping && entry.data.actionState === 'swing'
             ? Math.sin(elapsed * 18) * 1.1
             : -Math.sin(elapsed * 9) * amp * 0.7;
       }
@@ -1521,7 +2403,24 @@ export class SurvivalEngine {
 
       this.updateEntitiesInterpolation(dt, elapsed);
       this.updateAtmosphere(dt, elapsed);
+      if (this.renderer.shadowMap.enabled) {
+        this.shadowFrameToggle = !this.shadowFrameToggle;
+        if (this.shadowFrameToggle) {
+          this.renderer.shadowMap.needsUpdate = true;
+        }
+      }
       this.renderer.render(this.scene, this.camera);
+
+      if (this.showFps) {
+        this.fpsFrames++;
+        this.fpsAccum += dt;
+        if (this.fpsAccum >= 0.5) {
+          const fps = Math.round(this.fpsFrames / this.fpsAccum);
+          this.fpsFrames = 0;
+          this.fpsAccum = 0;
+          this.callbacks.onFpsUpdate?.(fps);
+        }
+      }
 
       if (this.isSoftwareGl) {
         this.afterDraw(tick);
@@ -1545,6 +2444,8 @@ export class SurvivalEngine {
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('pointerdown', this.onAudioGesture);
+    window.removeEventListener('touchstart', this.onAudioGesture);
     document.removeEventListener('pointerlockchange', this.onPointerLock);
     document.removeEventListener('mousemove', this.onMouseMove);
     this.renderer.domElement.removeEventListener('mousedown', this.onCanvasMouseDown);
@@ -1560,6 +2461,18 @@ export class SurvivalEngine {
     this.burstGeo.dispose();
     this.rainGeo.dispose();
     this.starGeo.dispose();
+    (this.starPoints.material as THREE.Material).dispose();
+    this.skyDome.geometry.dispose();
+    (this.skyDome.material as THREE.Material).dispose();
+    this.sunOrb.geometry.dispose();
+    (this.sunOrb.material as THREE.Material).dispose();
+    this.sunHalo.geometry.dispose();
+    (this.sunHalo.material as THREE.Material).dispose();
+    this.moonOrb.geometry.dispose();
+    (this.moonOrb.material as THREE.Material).dispose();
+    this.cloudMat.dispose();
+    this.cloudGeos.forEach((g) => g.dispose());
+    this.cloudGeos = [];
     this.geos.dispose();
     this.mats.dispose();
     this.sound.dispose();

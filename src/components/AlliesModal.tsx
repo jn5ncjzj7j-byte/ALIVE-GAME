@@ -75,8 +75,16 @@ export const AlliesModal: React.FC<AlliesModalProps> = ({
                       style={{ backgroundColor: p.color }}
                     />
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="truncate font-semibold text-[#f1efe7]">{p.name}</span>
+                        <span className="font-mono-tabular rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-[#cad2c5]">
+                          {p.userId}
+                        </span>
+                        {p.isAdmin && (
+                          <span className="rounded bg-[#e09f3e]/20 px-1.5 py-0.5 text-[10px] font-bold text-[#ffd166]">
+                            Admin
+                          </span>
+                        )}
                         {isAlly && (
                           <span className="flex items-center gap-1 text-xs font-semibold text-[#51cf66]">
                             <ShieldCheck className="h-3.5 w-3.5" />

@@ -10,6 +10,7 @@ export type NodeKind =
   | 'rock'
   | 'bush'
   | 'stick_pile'
+  | 'stone_pile'
   | 'bamboo'
   | 'ruin_crate';
 
@@ -32,10 +33,16 @@ export type ItemId =
   | 'torch'
   | 'leaf_bandage'
   | 'coconut_bidon'
-  | 'herbal_brew';
+  | 'herbal_brew'
+  | 'wooden_boat';
 
 export type StructureKind = 'campfire' | 'shelter' | 'water_collector';
 export type WeatherType = 'clear' | 'overcast' | 'rain';
+export interface WeatherHistoryEntry {
+  weather: WeatherType;
+  worldTime: number;
+  timestamp: number;
+}
 export type WildlifeKind = 'boar' | 'jaguar' | 'caiman';
 
 export interface ItemDef {
@@ -111,6 +118,7 @@ export const ITEMS: Record<ItemId, ItemDef> = {
     name: 'Green Coconut',
     category: 'food',
     description: 'Hydrating coconut water and crisp flesh.',
+    equippable: true,
     consumable: true,
     hydration: 28,
     hungerCarbs: 12,
@@ -122,6 +130,7 @@ export const ITEMS: Record<ItemId, ItemDef> = {
     name: 'Wild Banana',
     category: 'food',
     description: 'Sweet energy-rich jungle fruit.',
+    equippable: true,
     consumable: true,
     hungerCarbs: 26,
     hydration: 8,
@@ -143,6 +152,7 @@ export const ITEMS: Record<ItemId, ItemDef> = {
     name: 'Cooked Meat',
     category: 'food',
     description: 'Roasted protein-rich meat. Safe and restorative.',
+    equippable: true,
     consumable: true,
     hungerProtein: 42,
     energy: 16,
@@ -154,6 +164,7 @@ export const ITEMS: Record<ItemId, ItemDef> = {
     name: 'Charcoal',
     category: 'medicine',
     description: 'Collected from fires. Neutralizes food poisoning.',
+    equippable: true,
     consumable: true,
     curesPoison: true,
     hydration: -4,
@@ -204,7 +215,7 @@ export const ITEMS: Record<ItemId, ItemDef> = {
   },
   coconut_bidon: {
     id: 'coconut_bidon',
-    name: 'Clean Water Bidon',
+    name: 'Clean Bidon',
     category: 'food',
     description: 'Sealed coconut flask filled with pure boiled water.',
     equippable: true,
@@ -218,12 +229,21 @@ export const ITEMS: Record<ItemId, ItemDef> = {
     name: 'Herbal Infusion',
     category: 'medicine',
     description: 'Soothing jungle tea that cures poisoning and restores hydration.',
+    equippable: true,
     consumable: true,
     hydration: 35,
     hp: 20,
     energy: 14,
     curesPoison: true,
     maxStack: 8,
+  },
+  wooden_boat: {
+    id: 'wooden_boat',
+    name: 'Outrigger Canoe',
+    category: 'tool',
+    description: '2-player tropical outrigger canoe. Deploy on river or sea to sail together.',
+    equippable: true,
+    maxStack: 2,
   },
 };
 
@@ -305,6 +325,18 @@ export const CRAFT_RECIPES: CraftRecipe[] = [
       { itemId: 'coconut', count: 1 },
     ],
     note: 'Cures parasites and food poisoning.',
+  },
+  {
+    id: 'recipe_wooden_boat',
+    output: 'wooden_boat',
+    outputCount: 1,
+    ingredients: [
+      { itemId: 'long_stick', count: 4 },
+      { itemId: 'palm_leaf', count: 3 },
+      { itemId: 'fiber', count: 4 },
+      { itemId: 'resin', count: 2 },
+    ],
+    note: '2-seater outrigger canoe for rivers & open sea.',
   },
 ];
 
@@ -395,9 +427,23 @@ export interface WildlifeEntity {
   state: 'wander' | 'flee' | 'chase' | 'dead';
 }
 
+export interface WorldBoat {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  speed: number;
+  ownerName: string;
+  driverId: string | null;
+  passengerId: string | null;
+}
+
 export interface RemotePlayerState {
   id: string;
+  userId: string;
   name: string;
+  isAdmin: boolean;
   color: string;
   x: number;
   y: number;
@@ -408,7 +454,55 @@ export interface RemotePlayerState {
   actionState: 'idle' | 'walk' | 'sprint' | 'swing';
   hp: number;
   isDead: boolean;
+  isSleeping?: boolean;
+  godMode?: boolean;
   allyIds: string[];
+}
+
+export interface SavedSurvivorState {
+  roomId: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+  color: string;
+  isDead: boolean;
+  godMode: boolean;
+  vitals: PlayerVitals;
+  inventory: Partial<Record<ItemId, number>>;
+  hotbarItems: Array<ItemId | null>;
+  updatedAt: number;
+}
+
+export type GraphicsQuality = 'performance' | 'balanced' | 'ultra';
+
+export interface GameSettings {
+  quality: GraphicsQuality;
+  shadows: boolean;
+  lookSensitivity: number;
+  showFps?: boolean;
+}
+
+export interface AdminUserSummary {
+  userId: string;
+  username: string;
+  isAdmin: boolean;
+  online: boolean;
+  isSleeping?: boolean;
+  godMode?: boolean;
+  roomId?: string;
+  hp?: number;
+  x?: number;
+  z?: number;
+}
+
+export interface AdminGiftPayload {
+  itemId: ItemId;
+  count: number;
+  keepOnDeath: boolean;
+  fromAdmin: string;
+  timestamp: number;
 }
 
 export interface AllyInvite {
@@ -439,13 +533,13 @@ export interface PlayerVitals {
 }
 
 // ============================================================
-// DETERMINISTIC INFINITE ISLAND & ARCHIPELAGO TERRAIN MATH
+// INFINITE MAINLAND CONTINENT, RIVERS & COASTLINE TERRAIN MATH
 // ============================================================
 
 export function hash2D(ix: number, iz: number, seed: number): number {
-  let h = (ix * 374761393 + iz * 668265263 + seed * 1442695041) | 0;
-  h = ((h ^ (h >> 13)) * 1274126177) | 0;
-  h = h ^ (h >> 16);
+  let h = (Math.imul(ix, 374761393) + Math.imul(iz, 668265263) + Math.imul(seed, 1442695041)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h = h ^ (h >>> 16);
   return (h >>> 0) / 4294967296;
 }
 
@@ -488,47 +582,64 @@ export function fbm2D(x: number, z: number, seed: number, octaves = 4): number {
   return total / norm;
 }
 
+function getContinentMask(x: number, z: number, seed: number): number {
+  // Vast warped continental shelf so worlds form expansive mainlands with bays, peninsulas, and distant straits
+  const wx = x + fbm2D(x * 0.0032, z * 0.0032, seed + 61, 3) * 75;
+  const wz = z + fbm2D(x * 0.0032 + 37, z * 0.0032 - 23, seed + 97, 3) * 75;
+
+  const macro = fbm2D(wx * 0.00185, wz * 0.00185, seed + 17, 4);
+  const coastalDetail = fbm2D(x * 0.008, z * 0.008, seed + 223, 2) * 0.09;
+
+  // Ensure the central landing zone around (0, 0) connects smoothly into a huge mainland heartland
+  const originDist = Math.hypot(x - 16, z + 12);
+  const originShelf = Math.max(0, 1 - originDist / 220) * 0.34;
+
+  const raw = macro + coastalDetail + originShelf + 0.27;
+  const t = Math.max(0, Math.min(1, raw / 0.42));
+  return fade(t);
+}
+
 export function getRiverFactor(x: number, z: number, seed: number): number {
-  const warpX = fbm2D(x * 0.0032, z * 0.0032, seed + 77, 3) * 68;
-  const warpZ = fbm2D(x * 0.0032 + 19.3, z * 0.0032 - 8.1, seed + 131, 3) * 68;
-  const n = Math.abs(fbm2D((x + 36 + warpX) * 0.0052, (z + 24 + warpZ) * 0.0052, seed + 307, 3));
-  return n;
+  const warpX = fbm2D(x * 0.0032, z * 0.0032, seed + 77, 3) * 62;
+  const warpZ = fbm2D(x * 0.0032 + 19.3, z * 0.0032 - 8.1, seed + 131, 3) * 62;
+  return Math.abs(fbm2D((x + 34 + warpX) * 0.0052, (z + 22 + warpZ) * 0.0052, seed + 307, 3));
 }
 
 export function getBiomeAt(x: number, z: number, seed: number): BiomeType {
-  const river = getRiverFactor(x, z, seed);
-  if (river < 0.095) return 'riverbank';
+  const h = getTerrainHeight(x, z, seed);
+  if (h < WATER_LEVEL + 0.95) return 'riverbank';
 
-  const moisture = fbm2D(x * 0.0024 + 50, z * 0.0024 - 30, seed + 555, 3);
-  const elevationNoise = fbm2D(x * 0.0036 - 12, z * 0.0036 + 41, seed + 888, 3);
-
-  if (elevationNoise > 0.24) return 'highland';
-  if (moisture > 0.14) return 'bamboo_basin';
+  const moisture = fbm2D(x * 0.0045 + 50, z * 0.0045 - 30, seed + 555, 3);
+  if (h > 8.2) return 'highland';
+  if (moisture > 0.12) return 'bamboo_basin';
   return 'rainforest';
 }
 
 export function getTerrainHeight(x: number, z: number, seed: number): number {
-  // Broad continent-scale hills + deep valleys + majestic jungle plateaus
-  const macroContinent = fbm2D(x * 0.0018, z * 0.0018, seed + 211, 3) * 9.5;
-  const baseHills = fbm2D(x * 0.0075, z * 0.0075, seed, 4) * 10.5;
-  const detail = fbm2D(x * 0.036, z * 0.036, seed + 91, 2) * 1.15;
-  const ridge = Math.max(0, fbm2D(x * 0.0042 - 20, z * 0.0042 + 15, seed + 409, 3)) * 18.5;
+  const continentMask = getContinentMask(x, z, seed);
+  const detail = fbm2D(x * 0.04, z * 0.04, seed + 91, 2) * 0.95;
+  const hills = fbm2D(x * 0.011, z * 0.011, seed, 4) * 6.8;
+  const peak = Math.max(0, fbm2D(x * 0.0065 - 14, z * 0.0065 + 22, seed + 409, 3)) * 13.5;
 
-  let h = 3.8 + macroContinent + baseHills + detail + ridge * 0.55;
+  // Sea floor is -2.4m; continuous mainland rises from coastal beaches -> dense rainforest valleys -> highland ridges
+  const seaFloor = -2.4 + detail * 0.35;
+  const landHeight = 1.65 + Math.max(0, hills + 3.0) + peak * continentMask + detail;
+  let h = lerp(seaFloor, landHeight, Math.pow(continentMask, 0.68));
 
-  // Flatten gentle coastal-style spawn clearing around (0,0)
-  const distFromOrigin = Math.hypot(x, z);
-  if (distFromOrigin < 24) {
-    const t = Math.max(0, Math.min(1, (distFromOrigin - 10) / 14));
-    h = lerp(2.1 + detail * 0.22, h, fade(t));
+  // Carve wide navigable rivers meandering across the mainland out to the coast
+  if (continentMask > 0.22) {
+    const river = getRiverFactor(x, z, seed);
+    if (river < 0.095) {
+      const bankT = fade(river / 0.095);
+      h = lerp(-1.45 + detail * 0.22, h, bankT);
+    }
   }
 
-  // Carve wide winding tropical rivers and lagoons
-  const river = getRiverFactor(x, z, seed);
-  if (river < 0.088) {
-    const bankT = fade(river / 0.088);
-    const riverBed = -1.9 + detail * 0.25;
-    h = lerp(riverBed, h, bankT);
+  // Gentle flat beach-side clearing at spawn (0, 0)
+  const distFromOrigin = Math.hypot(x, z);
+  if (distFromOrigin < 20) {
+    const t = Math.max(0, Math.min(1, (distFromOrigin - 8) / 12));
+    h = lerp(2.2 + detail * 0.2, h, fade(t));
   }
 
   return h;
@@ -544,6 +655,63 @@ export function createSeededRng(seedNum: number): () => number {
   };
 }
 
+export function getNodeMaxHp(kind: NodeKind): number {
+  switch (kind) {
+    case 'tree':
+      return 10;
+    case 'palm':
+      return 7;
+    case 'rock':
+      return 6;
+    case 'bamboo':
+      return 5;
+    case 'banana':
+    case 'ruin_crate':
+      return 2;
+    case 'bush':
+    case 'stick_pile':
+    case 'stone_pile':
+      return 1;
+  }
+}
+
+export function canToolHarvestNode(kind: NodeKind, tool: ItemId | null): boolean {
+  if (kind === 'tree' || kind === 'palm') {
+    return tool === 'stone_axe' || tool === 'stone_blade' || tool === 'wooden_spear';
+  }
+  if (kind === 'rock') {
+    return tool === 'stone_axe' || tool === 'stone_blade';
+  }
+  if (kind === 'bamboo') {
+    return tool === 'stone_axe' || tool === 'stone_blade' || tool === 'wooden_spear';
+  }
+  return true;
+}
+
+export function getHarvestDamage(kind: NodeKind, tool: ItemId | null): number {
+  if (!canToolHarvestNode(kind, tool)) return 0;
+  if (kind === 'tree' || kind === 'palm' || kind === 'rock' || kind === 'bamboo') {
+    if (tool === 'stone_axe') return 2.5;
+    if (tool === 'stone_blade') return 1.5;
+    if (tool === 'wooden_spear') return 1.2;
+    return 0;
+  }
+  return 1;
+}
+
+export function getRandomIslandSpawn(seed: number): { x: number; y: number; z: number } {
+  for (let attempt = 0; attempt < 90; attempt++) {
+    const x = (Math.random() - 0.5) * 620;
+    const z = (Math.random() - 0.5) * 620;
+    const y = getTerrainHeight(x, z, seed);
+    if (y > WATER_LEVEL + 0.85 && y < 10.5) {
+      return { x, y, z };
+    }
+  }
+  const fallbackY = getTerrainHeight(0, 0, seed);
+  return { x: 0, y: fallbackY, z: 0 };
+}
+
 export function generateChunkNodes(cx: number, cz: number, seed: number): WorldNode[] {
   const chunkSeed = (cx * 73856093) ^ (cz * 19349663) ^ (seed * 83492791);
   const rng = createSeededRng(chunkSeed);
@@ -551,101 +719,86 @@ export function generateChunkNodes(cx: number, cz: number, seed: number): WorldN
 
   const minX = cx * CHUNK_SIZE;
   const minZ = cz * CHUNK_SIZE;
-  const attempts = 32;
+  const attempts = 36;
 
   for (let i = 0; i < attempts; i++) {
     const x = minX + 1.5 + rng() * (CHUNK_SIZE - 3);
     const z = minZ + 1.5 + rng() * (CHUNK_SIZE - 3);
 
-    if (Math.hypot(x, z) < 6.0) continue;
+    if (Math.hypot(x, z) < 5.5) continue;
 
     const y = getTerrainHeight(x, z, seed);
-    if (y < WATER_LEVEL + 0.14) continue;
+    if (y < WATER_LEVEL + 0.16) continue;
 
     const biome = getBiomeAt(x, z, seed);
     const roll = rng();
 
     let kind: NodeKind = 'tree';
-    let maxHp = 4;
     let scale = 0.85 + rng() * 0.48;
 
-    // Rare ancient expedition crates / ruins in jungle
-    if (i === 0 && rng() < 0.16 && Math.hypot(x, z) > 16) {
+    if (i === 0 && rng() < 0.22 && Math.hypot(x, z) > 15) {
       kind = 'ruin_crate';
-      maxHp = 2;
       scale = 1.0;
     } else if (biome === 'riverbank') {
-      if (roll < 0.24) {
-        kind = 'rock';
-        maxHp = 3;
-      } else if (roll < 0.52) {
+      if (roll < 0.32) {
         kind = 'palm';
-        maxHp = 3;
-      } else if (roll < 0.74) {
-        kind = 'bush';
-        maxHp = 1;
-      } else if (roll < 0.9) {
+      } else if (roll < 0.5) {
+        kind = 'stone_pile';
+      } else if (roll < 0.65) {
+        kind = 'rock';
+      } else if (roll < 0.82) {
         kind = 'stick_pile';
-        maxHp = 1;
+      } else if (roll < 0.92) {
+        kind = 'bush';
       } else {
         kind = 'banana';
-        maxHp = 2;
       }
     } else if (biome === 'bamboo_basin') {
-      if (roll < 0.36) {
+      if (roll < 0.34) {
         kind = 'bamboo';
-        maxHp = 2;
-      } else if (roll < 0.55) {
+      } else if (roll < 0.52) {
         kind = 'banana';
-        maxHp = 2;
-      } else if (roll < 0.72) {
+      } else if (roll < 0.7) {
         kind = 'bush';
-        maxHp = 1;
-      } else if (roll < 0.86) {
+      } else if (roll < 0.82) {
         kind = 'stick_pile';
-        maxHp = 1;
+      } else if (roll < 0.9) {
+        kind = 'stone_pile';
       } else {
         kind = 'tree';
-        maxHp = 4;
       }
     } else if (biome === 'highland') {
-      if (roll < 0.35) {
+      if (roll < 0.3) {
         kind = 'rock';
-        maxHp = 3;
-      } else if (roll < 0.6) {
+      } else if (roll < 0.45) {
+        kind = 'stone_pile';
+      } else if (roll < 0.7) {
         kind = 'tree';
-        maxHp = 4;
-      } else if (roll < 0.78) {
+      } else if (roll < 0.86) {
         kind = 'stick_pile';
-        maxHp = 1;
       } else {
         kind = 'bush';
-        maxHp = 1;
       }
     } else {
-      if (roll < 0.38) {
+      if (roll < 0.35) {
         kind = 'tree';
-        maxHp = 4;
-      } else if (roll < 0.54) {
+      } else if (roll < 0.49) {
         kind = 'palm';
-        maxHp = 3;
-      } else if (roll < 0.66) {
+      } else if (roll < 0.61) {
         kind = 'banana';
-        maxHp = 2;
-      } else if (roll < 0.81) {
+      } else if (roll < 0.76) {
         kind = 'bush';
-        maxHp = 1;
-      } else if (roll < 0.91) {
+      } else if (roll < 0.86) {
         kind = 'stick_pile';
-        maxHp = 1;
+      } else if (roll < 0.94) {
+        kind = 'stone_pile';
       } else {
         kind = 'rock';
-        maxHp = 3;
       }
     }
 
     let tooClose = false;
-    const minDist = kind === 'tree' || kind === 'palm' ? 3.2 : 1.85;
+    const minDist = kind === 'tree' || kind === 'palm' ? 3.1 : 1.85;
     for (const existing of nodes) {
       if (Math.hypot(existing.x - x, existing.z - z) < minDist) {
         tooClose = true;
@@ -662,7 +815,7 @@ export function generateChunkNodes(cx: number, cz: number, seed: number): WorldN
       z,
       scale,
       rotY: rng() * Math.PI * 2,
-      maxHp,
+      maxHp: getNodeMaxHp(kind),
     });
   }
 
@@ -677,9 +830,8 @@ export function hashRoomSeed(roomId: string): number {
   return (Math.abs(h) % 900000) + 100000;
 }
 
-// WebSocket Message Contracts
 export type ClientMessage =
-  | { type: 'join'; roomId: string; name: string; color: string }
+  | { type: 'join'; token: string; roomId: string; color: string }
   | {
       type: 'player:move';
       x: number;
@@ -692,6 +844,20 @@ export type ClientMessage =
       hp: number;
       isDead: boolean;
     }
+  | { type: 'player:respawn' }
+  | {
+      type: 'player:sync_state';
+      vitals: PlayerVitals;
+      inventory: Partial<Record<ItemId, number>>;
+      hotbarItems: Array<ItemId | null>;
+    }
+  | {
+      type: 'player:logout';
+      vitals: PlayerVitals;
+      inventory: Partial<Record<ItemId, number>>;
+      hotbarItems: Array<ItemId | null>;
+    }
+  | { type: 'player:consume_or_drop_protected'; itemId: ItemId; count: number }
   | { type: 'player:hit'; targetPlayerId: string; damage: number }
   | { type: 'ally:invite'; targetPlayerId: string }
   | { type: 'ally:respond'; fromPlayerId: string; accept: boolean }
@@ -706,38 +872,110 @@ export type ClientMessage =
   | { type: 'item:drop'; itemId: ItemId; count: number; x: number; y: number; z: number }
   | { type: 'item:pickup'; dropId: string }
   | { type: 'wildlife:hit'; entityId: string; damage: number; px: number; pz: number }
-  | { type: 'chat:send'; text: string };
+  | { type: 'boat:place'; x: number; z: number; yaw: number }
+  | { type: 'boat:board'; boatId: string }
+  | { type: 'boat:drive'; boatId: string; x: number; z: number; yaw: number; speed: number }
+  | { type: 'boat:exit'; boatId: string }
+  | { type: 'chat:send'; text: string }
+  | { type: 'admin:list_users' }
+  | { type: 'admin:set_role'; targetUserId: string; isAdmin: boolean }
+  | {
+      type: 'admin:give_item';
+      targetUserId: string;
+      itemId: ItemId;
+      count: number;
+      keepOnDeath: boolean;
+    }
+  | { type: 'admin:set_time'; hour: number }
+  | { type: 'admin:freeze_time'; locked: boolean }
+  | { type: 'admin:set_weather'; weather: WeatherType }
+  | { type: 'admin:broadcast'; text: string }
+  | { type: 'admin:heal_user'; targetUserId: string }
+  | { type: 'admin:heal_all' }
+  | { type: 'admin:toggle_godmode'; targetUserId: string; enabled: boolean }
+  | { type: 'admin:kill_user'; targetUserId: string }
+  | { type: 'admin:teleport'; mode: 'to_user' | 'summon_user'; targetUserId: string }
+  | { type: 'admin:teleport_coords'; x: number; z: number }
+  | { type: 'admin:spawn_boat'; x: number; z: number; yaw: number }
+  | { type: 'admin:clear_boats' }
+  | { type: 'admin:spawn_wildlife'; kind: WildlifeKind; x: number; z: number }
+  | { type: 'admin:clear_wildlife' }
+  | { type: 'admin:kick_user'; targetUserId: string };
 
 export type ServerMessage =
   | {
       type: 'world:init';
       playerId: string;
+      userId: string;
+      username: string;
+      isAdmin: boolean;
       roomId: string;
       seed: number;
+      spawnX: number;
+      spawnY: number;
+      spawnZ: number;
+      spawnYaw?: number;
       worldTime: number;
+      timeFrozen?: boolean;
       weather: WeatherType;
       depletedNodes: string[];
       structures: WorldStructure[];
       droppedItems: DroppedItem[];
       wildlife: WildlifeEntity[];
+      boats: WorldBoat[];
       players: RemotePlayerState[];
       chatHistory: ChatMessage[];
+      protectedCounts: Partial<Record<ItemId, number>>;
+      pendingGifts: AdminGiftPayload[];
+      savedVitals?: PlayerVitals;
+      savedInventory?: Partial<Record<ItemId, number>>;
+      savedHotbar?: Array<ItemId | null>;
+      savedGodMode?: boolean;
+      restoredFromSleeper?: boolean;
     }
+  | { type: 'auth:error'; message: string }
   | {
       type: 'world:tick';
       worldTime: number;
+      timeFrozen?: boolean;
       weather: WeatherType;
       players: RemotePlayerState[];
       wildlife: WildlifeEntity[];
+      boats: WorldBoat[];
     }
+  | {
+      type: 'player:respawned';
+      x: number;
+      y: number;
+      z: number;
+      protectedCounts: Partial<Record<ItemId, number>>;
+    }
+  | { type: 'player:teleported'; x: number; y: number; z: number; reason: string }
+  | { type: 'player:healed'; byAdmin: string }
+  | { type: 'player:godmode'; enabled: boolean; byAdmin: string }
+  | { type: 'player:logged_out'; message: string }
+  | { type: 'player:kicked'; reason: string }
   | { type: 'node:depleted'; nodeId: string }
   | { type: 'node:respawned'; nodeId: string }
   | { type: 'structure:added'; structure: WorldStructure }
   | { type: 'structure:updated'; structure: WorldStructure }
+  | { type: 'boat:added'; boat: WorldBoat }
+  | { type: 'boat:updated'; boat: WorldBoat }
+  | { type: 'boat:removed'; boatId: string }
   | { type: 'drop:added'; drop: DroppedItem }
   | { type: 'drop:removed'; dropId: string }
   | { type: 'player:left'; playerId: string }
   | { type: 'player:attacked'; targetPlayerId: string; damage: number; cause: string }
   | { type: 'ally:invited'; fromId: string; fromName: string; fromColor: string }
   | { type: 'ally:notice'; text: string }
-  | { type: 'chat:message'; message: ChatMessage };
+  | { type: 'chat:message'; message: ChatMessage }
+  | { type: 'admin:users'; users: AdminUserSummary[] }
+  | {
+      type: 'admin:gift_received';
+      itemId: ItemId;
+      count: number;
+      keepOnDeath: boolean;
+      fromAdmin: string;
+    }
+  | { type: 'admin:role_updated'; isAdmin: boolean; message: string }
+  | { type: 'admin:notice'; text: string };

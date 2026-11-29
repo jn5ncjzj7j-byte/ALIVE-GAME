@@ -1,0 +1,17 @@
+{
+  "nextUserNum": 1002,
+  "accounts": {
+    "misg2733": {
+      "userId": "CZ-1001",
+      "username": "misg2733",
+      "key": "misg2733",
+      "passwordHash": "4431f9dadb06de04c6b1fe3db7f3ae17:65e1a79320173a718801cc154ae2790f5d84bc0f21ff2afabe2dfc31c97ea1b5e4de46e9f61e5ac9d19fefccecc09eb3d40a021637da0aed95bd0fe86ec56e41",
+      "isAdmin": true,
+      "protectedCounts": {
+        "stone_blade": 1
+      },
+      "pendingGifts": [],
+      "createdAt": 1795853315394
+    }
+  }
+}
