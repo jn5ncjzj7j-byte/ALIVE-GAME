@@ -37,12 +37,8 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: android-actions/setup-android@v3
-      - name: Install Android SDK packages
-        run: |
-          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | head -n 1)"
-          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
-          yes | "$SDKMANAGER" --licenses
-          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
       - run: bun install --no-save
       - run: bun run build
       - run: bunx cap add android
@@ -111,6 +107,7 @@ jobs:
           image.save(path / "icon.ico", format="ICO", sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
           image.save(path / "icon.icns", format="ICNS")
           PY
+        shell: bash
       - run: bun install --no-save
       - run: bun run tauri build
       - uses: actions/upload-artifact@v4
