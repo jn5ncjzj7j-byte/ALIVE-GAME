@@ -1,9 +1,15 @@
-const configuredServerUrl = import.meta.env.VITE_SERVER_URL?.trim().replace(/\/+$/, '') || 'https://alive-game-server.onrender.com';
+import { Capacitor } from '@capacitor/core';
+
+const configuredServerUrl = import.meta.env.VITE_SERVER_URL?.trim().replace(/\/+$/, '') ?? '';
+const defaultNativeServerUrl = 'https://alive-game-server.onrender.com';
 
 function getServerBaseUrl(): string {
   if (configuredServerUrl) return configuredServerUrl;
-  if (typeof window !== 'undefined' && /^https?:$/.test(window.location.protocol)) return window.location.origin;
-  throw new Error('The online game server is not configured. Set VITE_SERVER_URL to your ALIVE-GAME server address and rebuild the app.');
+  if (typeof window !== 'undefined') {
+    const isNative = Capacitor.isNativePlatform() || window.location.protocol === 'tauri:' || window.location.hostname === 'tauri.localhost';
+    if (!isNative && /^https?:$/.test(window.location.protocol)) return window.location.origin;
+  }
+  return defaultNativeServerUrl;
 }
 
 export function serverApiUrl(path: string): string {
