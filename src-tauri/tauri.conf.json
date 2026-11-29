@@ -4,8 +4,8 @@
   "version": "1.0.0",
   "identifier": "com.alivegame.desktop",
   "build": {
-    "beforeDevCommand": "npm run dev:web",
-    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:3000",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
   },
