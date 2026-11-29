@@ -42,6 +42,7 @@ Install the Rust toolchain and the platform prerequisites for Tauri 2. Configure
 
 ```sh
 npm install
+npm run tauri -- icon src-tauri/icons/icon.svg
 npm run tauri build
 ```
 
