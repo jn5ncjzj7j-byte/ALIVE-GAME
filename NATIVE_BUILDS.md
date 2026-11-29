@@ -8,20 +8,24 @@ ALIVE-GAME keeps one React and Three.js game client and one shared online multip
 - Windows, macOS, and Linux use Tauri 2.
 - The existing browser version remains available.
 
-## Configure the online server
+## Online server
 
-Create a local `.env` file from `.env.example` and set `VITE_SERVER_URL` to the public HTTPS address of the deployed ALIVE-GAME server. The server must support HTTPS requests and secure WebSocket connections at the same origin:
+The repository includes a Render deployment blueprint and Dockerfile. Deploy the repository to Render using the blueprint in `render.yaml`. The service is configured for Singapore, uses HTTPS, keeps account data on a persistent disk, and generates a private session secret.
+
+The default native server address is `https://alive-game-server.onrender.com`. If Render assigns a different service address, set `VITE_SERVER_URL` to that address when building the native apps. The app and server must share this endpoint for account login, room discovery, and secure WebSocket multiplayer.
+
+The server exposes:
 
 - `/api/auth/status`
 - `/api/auth/login`
 - `/api/rooms`
 - `/ws`
 
-The native clients use this configured online server. They do not start a separate local multiplayer server. Never commit production credentials or private environment files.
+The native clients connect to the same online server. They do not start separate multiplayer servers. Never commit production credentials or private environment files.
 
 ## Build mobile apps
 
-Install dependencies, configure `.env`, then run:
+Install dependencies, configure `VITE_SERVER_URL` if the default server address differs, then run:
 
 ```sh
 npm install
@@ -34,7 +38,7 @@ Open the generated `android` project in Android Studio or the generated `ios/App
 
 ## Build desktop apps
 
-Install the Rust toolchain and the platform prerequisites for Tauri 2. Configure `.env`, then run:
+Install the Rust toolchain and the platform prerequisites for Tauri 2. Configure `VITE_SERVER_URL` if the default server address differs, then run:
 
 ```sh
 npm install
@@ -46,8 +50,8 @@ Tauri produces platform-native installers for the operating system where the bui
 ## Development
 
 ```sh
-npm run dev:web
+npm run dev
 npm run tauri dev
 ```
 
-The browser development server uses the current origin when `VITE_SERVER_URL` is unset. Native builds require `VITE_SERVER_URL` because their bundled app origin is not the online game server.
+The browser development server uses the current origin when `VITE_SERVER_URL` is unset. Native builds use the configured online game server address.
