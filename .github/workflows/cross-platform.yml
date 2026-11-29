@@ -88,29 +88,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - if: matrix.platform == 'linux'
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev
-      - name: Generate application icons
-        run: |
-          python -m pip install pillow
-          python - <<'PY'
-          from PIL import Image, ImageDraw
-          from pathlib import Path
-          path = Path("src-tauri/icons")
-          path.mkdir(parents=True, exist_ok=True)
-          image = Image.new("RGBA", (1024, 1024), (16, 62, 48, 255))
-          draw = ImageDraw.Draw(image)
-          draw.ellipse((170, 120, 854, 804), fill=(38, 132, 91, 255))
-          draw.polygon([(512, 170), (300, 570), (724, 570)], fill=(193, 226, 156, 255))
-          draw.rectangle((465, 540, 559, 850), fill=(106, 72, 48, 255))
-          image.save(path / "icon.png")
-          for size in (32, 128, 256, 512):
-              image.resize((size, size)).save(path / f"{size}x{size}.png")
-          image.save(path / "icon.ico", format="ICO", sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-          image.save(path / "icon.icns", format="ICNS")
-          PY
-        shell: bash
       - run: bun install --no-save
-      - run: bun run tauri build
-      - uses: actions/upload-artifact@v4
+      - run: bunx tauri icon src-tauri/icons/icon.svg
+      - run: bun run tauri build      - uses: actions/upload-artifact@v4
         with:
           name: alive-game-${{ matrix.platform }}
           path: |
