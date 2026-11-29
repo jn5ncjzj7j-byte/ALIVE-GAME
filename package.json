@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "NODE_ENV=development tsx server.ts",
+    "dev": "cross-env NODE_ENV=development tsx server.ts",
     "build": "vite build",
     "start": "node server.ts",
     "preview": "vite preview",
@@ -48,6 +48,7 @@
     "typescript": "^7.0.2",
     "@types/express": "^4.17.21",
     "@capacitor/cli": "^7.4.3",
-    "@tauri-apps/cli": "^2.8.4"
+    "@tauri-apps/cli": "^2.8.4",
+    "cross-env": "^10.1.0"
   }
 }
