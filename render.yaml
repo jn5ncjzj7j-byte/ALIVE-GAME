@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: alive-game-server
+    runtime: docker
+    plan: starter
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/rooms
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: NODE_ENV
+        value: production
+      - key: SESSION_SECRET
+        generateValue: true
+    disk:
+      name: alive-game-data
+      mountPath: /app/.data
+      sizeGB: 1
