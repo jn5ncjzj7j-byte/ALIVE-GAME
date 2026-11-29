@@ -1,4 +1,4 @@
-const configuredServerUrl = import.meta.env.VITE_SERVER_URL?.trim().replace(/\/+$/, '') ?? '';
+const configuredServerUrl = import.meta.env.VITE_SERVER_URL?.trim().replace(/\/+$/, '') || 'https://alive-game-server.onrender.com';
 
 function getServerBaseUrl(): string {
   if (configuredServerUrl) return configuredServerUrl;
