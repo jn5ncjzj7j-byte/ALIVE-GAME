@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { serverApiUrl, serverWebSocketUrl } from './lib/server';
 import {
   Backpack,
   BookOpen,
@@ -377,7 +378,7 @@ export default function App() {
     }
     const timer = window.setTimeout(async () => {
       try {
-        const res = await fetch(`/api/auth/status?username=${encodeURIComponent(trimmed)}`);
+        const res = await fetch(serverApiUrl(`/api/auth/status?username=${encodeURIComponent(trimmed)}`));
         if (!res.ok) return;
         const data = (await res.json()) as {
           valid: boolean;
@@ -407,7 +408,7 @@ export default function App() {
     if (joined) return;
     const loadRooms = async () => {
       try {
-        const res = await fetch('/api/rooms');
+        const res = await fetch(serverApiUrl('/api/rooms'));
         if (res.ok) {
           const data = (await res.json()) as { rooms: RoomSummary[] };
           setLiveRooms(data.rooms);
@@ -862,7 +863,7 @@ export default function App() {
     };
 
     try {
-      const res = await fetch('/api/auth/login', {
+      const res = await fetch(serverApiUrl('/api/auth/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: cleanUser, password }),
@@ -905,8 +906,7 @@ export default function App() {
       wsRef.current = null;
     }
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+    const ws = new WebSocket(serverWebSocketUrl('/ws'));
     wsRef.current = ws;
 
     ws.onopen = () => {
